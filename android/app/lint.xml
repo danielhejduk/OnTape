@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- abiFilters comes from the ontape.abis property, which includes x86_64
+         by default; lint can't evaluate it and reports x86_64 as missing. -->
+    <issue id="ChromeOsAbiSupport" severity="ignore" />
+</lint>

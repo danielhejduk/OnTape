@@ -222,7 +222,6 @@ fun ShelfScreen(onTape: OnTape, deck: Deck, snackbar: SnackbarHostState, scope: 
             val side = loaded?.facing ?: tape.facing
             val position = loaded?.positionMs ?: tape.positionMs
             ListItem(
-                headlineContent = { Text(tape.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
                 supportingContent = { Text("${tape.cassette.name} · side $side · ${time(position)}") },
                 trailingContent = {
                     if (loaded == null) {
@@ -237,7 +236,9 @@ fun ShelfScreen(onTape: OnTape, deck: Deck, snackbar: SnackbarHostState, scope: 
                     ListItemDefaults.colors()
                 },
                 modifier = Modifier.clickable { deck.load(tape.id) },
-            )
+            ) {
+                Text(tape.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
         }
     }
 }
@@ -311,7 +312,6 @@ fun ImportScreen(onTape: OnTape, onDone: (message: String) -> Unit) {
     LazyColumn {
         items(albums.filter { "${it.title} ${it.artist}".contains(query, ignoreCase = true) }) { album ->
             ListItem(
-                headlineContent = { Text(album.title) },
                 supportingContent = { Text("${album.artist} · ${album.songs.size} songs") },
                 modifier = Modifier.clickable(enabled = recording == null) {
                     recording = album.title
@@ -323,7 +323,9 @@ fun ImportScreen(onTape: OnTape, onDone: (message: String) -> Unit) {
                         recording = null
                     }
                 },
-            )
+            ) {
+                Text(album.title)
+            }
         }
     }
 }

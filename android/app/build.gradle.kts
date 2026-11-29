@@ -14,7 +14,9 @@ val rustAbis: List<String> = providers.gradleProperty("ontape.abis")
 android {
     namespace = "tech.hejduk.ontape"
     compileSdk {
-        version = release(37)
+        version = release(37) {
+            minorApiLevel = 2
+        }
     }
     ndkVersion = "29.0.14206865"
 
@@ -146,7 +148,7 @@ val uniffiBindings = tasks.register<UniffiBindgenTask>("uniffiBindings") {
     outDir.set(uniffiOutDir)
 }
 
-android.sourceSets.getByName("main").kotlin.srcDir(uniffiOutDir)
+android.sourceSets.getByName("main").kotlin.directories.add(uniffiOutDir.path)
 
 tasks.named("preBuild") { dependsOn(uniffiBindings) }
 

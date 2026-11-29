@@ -2,7 +2,7 @@ package tech.hejduk.ontape
 
 import android.app.Application
 import android.content.Context
-import android.net.Uri
+import androidx.core.net.toUri
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
@@ -32,7 +32,7 @@ class OnTapeApp : Application() {
         // only the content resolver can open.
         setFileOpener(object : FileOpener {
             override fun openFd(uri: String): Int? =
-                runCatching { contentResolver.openFileDescriptor(Uri.parse(uri), "r")?.detachFd() }.getOrNull()
+                runCatching { contentResolver.openFileDescriptor(uri.toUri(), "r")?.detachFd() }.getOrNull()
         })
     }
 
