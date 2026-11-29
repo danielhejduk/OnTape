@@ -1,3 +1,10 @@
 <resources>
     <string name="app_name">OnTape</string>
+    <string name="playback_channel">Playback</string>
+    <string name="side">Side %1$s</string>
+    <string name="play">Play</string>
+    <string name="stop">Stop</string>
+    <string name="rewind">Rewind</string>
+    <string name="fast_forward">Fast-forward</string>
+    <string name="flip">Flip</string>
 </resources>

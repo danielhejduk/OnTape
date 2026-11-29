@@ -23,6 +23,24 @@ class Deck(private val onTape: OnTape) {
     var message: String? by mutableStateOf(null)
 
     private var titledTape: Long? = null
+    private val listeners = mutableListOf<() -> Unit>()
+
+    /** Whether the tape is turning (playing, winding or cueing). */
+    val moving: Boolean
+        get() = when (status.state) {
+            DeckState.Empty, DeckState.Stopped -> false
+            DeckState.Playing, is DeckState.Winding, is DeckState.Cueing -> true
+        }
+
+    fun addListener(listener: () -> Unit) {
+        listeners += listener
+    }
+
+    fun removeListener(listener: () -> Unit) {
+        listeners -= listener
+    }
+
+    fun releaseSpeaker() = speaker.release()
 
     init {
         refresh()
@@ -71,6 +89,7 @@ class Deck(private val onTape: OnTape) {
             song = track?.title
             speaker.follow(track)
         }.onFailure { message = describe(it) }
+        listeners.toList().forEach { it() }
     }
 }
 

@@ -1,6 +1,8 @@
 package tech.hejduk.ontape
 
+import android.Manifest
 import android.content.ContentResolver
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore.Audio.Media
@@ -62,12 +64,19 @@ import ontape.core.ImportTrack
 import tech.hejduk.ontape.ui.theme.OnTapeTheme
 
 class MainActivity : ComponentActivity() {
-    private val onTape by lazy { OnTape.open(filesDir.resolve("ontape.db").path) }
-    private val deck by lazy { Deck(onTape) }
+    private val onTape get() = app.onTape
+    private val deck get() = app.deck
+
+    private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 while (true) {
@@ -90,11 +99,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-    }
-
-    override fun onStop() {
-        super.onStop()
-        deck.pause()
     }
 }
 
