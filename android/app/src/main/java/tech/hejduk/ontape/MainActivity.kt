@@ -2,10 +2,13 @@ package tech.hejduk.ontape
 
 import android.Manifest
 import android.content.ContentResolver
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore.Audio.Media
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -22,6 +25,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -31,6 +35,10 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -50,17 +58,17 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.repeatOnLifecycle
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ontape.core.DeckState
 import ontape.core.Direction
-import ontape.core.OnTape
 import ontape.core.ImportTrack
+import ontape.core.OnTape
+import ontape.core.RecordedTape
+import ontape.core.TapeSummary
 import tech.hejduk.ontape.ui.theme.OnTapeTheme
 
 class MainActivity : ComponentActivity() {
@@ -68,36 +76,55 @@ class MainActivity : ComponentActivity() {
     private val deck get() = app.deck
 
     private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    private var askedForNotifications = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                while (true) {
-                    deck.tick()
-                    delay(100)
-                }
-            }
-        }
         setContent {
             OnTapeTheme {
+                val snackbar = remember { SnackbarHostState() }
+                // Outlives the screens, so a pending "Undo" isn't lost when switching.
+                val scope = rememberCoroutineScope()
                 var importing by remember { mutableStateOf(false) }
                 BackHandler(importing) { importing = false }
+                // The playback notification only matters once a tape turns.
+                LaunchedEffect(deck.moving) { if (deck.moving) askForNotifications() }
                 Scaffold(
                     topBar = { TopBar(importing, onImport = { importing = true }, onBack = { importing = false }) },
                     bottomBar = { DeckBar(deck) },
+                    snackbarHost = { SnackbarHost(snackbar) },
                 ) { padding ->
                     Column(Modifier.padding(padding)) {
-                        if (importing) ImportScreen(onTape) { importing = false } else ShelfScreen(onTape, deck)
+                        if (importing) {
+                            ImportScreen(onTape) { message ->
+                                importing = false
+                                scope.launch { snackbar.showSnackbar(message) }
+                            }
+                        } else {
+                            ShelfScreen(onTape, deck, snackbar, scope)
+                        }
                     }
                 }
             }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        app.uiVisible = true
+    }
+
+    override fun onStop() {
+        app.uiVisible = false
+        super.onStop()
+    }
+
+    private fun askForNotifications() {
+        if (askedForNotifications || Build.VERSION.SDK_INT < 33) return
+        askedForNotifications = true
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 }
@@ -157,19 +184,40 @@ fun time(ms: ULong): String {
 }
 
 @Composable
-fun ShelfScreen(onTape: OnTape, deck: Deck) {
+fun ShelfScreen(onTape: OnTape, deck: Deck, snackbar: SnackbarHostState, scope: CoroutineScope) {
     val inDeck = deck.status.tape
-    var deletions by remember { mutableIntStateOf(0) }
-    val tapes = remember(inDeck?.id, deck.status.state, deletions) {
-        runCatching { onTape.listTapes() }.getOrDefault(emptyList())
+    var reloads by remember { mutableIntStateOf(0) }
+    // Thrown away but still undoable: hidden now, deleted once the snackbar goes.
+    var binned by remember { mutableStateOf(emptySet<Long>()) }
+    var tapes by remember { mutableStateOf<List<TapeSummary>?>(null) }
+    LaunchedEffect(inDeck?.id, deck.status.state, reloads) {
+        tapes = withContext(Dispatchers.IO) { runCatching { onTape.listTapes() }.getOrDefault(emptyList()) }
     }
-    if (tapes.isEmpty()) {
+    val shelf = tapes?.filter { it.id !in binned } ?: return
+    if (shelf.isEmpty()) {
         Hint("No tapes yet.\nTap + to record an album onto tape.")
         return
     }
+
+    fun throwAway(tape: TapeSummary) {
+        binned = binned + tape.id
+        scope.launch {
+            val result = snackbar.showSnackbar(
+                "Threw away “${tape.title}”",
+                actionLabel = "Undo",
+                duration = SnackbarDuration.Short,
+            )
+            if (result != SnackbarResult.ActionPerformed) {
+                withContext(Dispatchers.IO) { runCatching { onTape.deleteTape(tape.id) } }
+                reloads++
+            }
+            binned = binned - tape.id
+        }
+    }
+
     LazyColumn {
         if (inDeck == null) item { Hint("Tap a tape to play it.") }
-        items(tapes, key = { it.id }) { tape ->
+        items(shelf, key = { it.id }) { tape ->
             val loaded = inDeck?.takeIf { it.id == tape.id }
             val side = loaded?.facing ?: tape.facing
             val position = loaded?.positionMs ?: tape.positionMs
@@ -178,10 +226,9 @@ fun ShelfScreen(onTape: OnTape, deck: Deck) {
                 supportingContent = { Text("${tape.cassette.name} · side $side · ${time(position)}") },
                 trailingContent = {
                     if (loaded == null) {
-                        IconButton({
-                            runCatching { onTape.deleteTape(tape.id) }
-                            deletions++
-                        }) { Icon(painterResource(R.drawable.ic_delete), "Throw away") }
+                        IconButton({ throwAway(tape) }) {
+                            Icon(painterResource(R.drawable.ic_delete), "Throw away")
+                        }
                     }
                 },
                 colors = if (loaded != null) {
@@ -202,19 +249,51 @@ fun Hint(text: String) {
     }
 }
 
+/** The answer to the music permission: not known yet, yes or no. */
+private enum class Access { ASKING, GRANTED, DENIED }
+
 @Composable
-fun ImportScreen(onTape: OnTape, onDone: () -> Unit) {
+fun ImportScreen(onTape: OnTape, onDone: (message: String) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val audio = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
+    var access by remember {
+        val granted = ContextCompat.checkSelfPermission(ctx, audio) == PackageManager.PERMISSION_GRANTED
+        mutableStateOf(if (granted) Access.GRANTED else Access.ASKING)
+    }
     var albums by remember { mutableStateOf(emptyList<Album>()) }
     var query by remember { mutableStateOf("") }
     var recording by remember { mutableStateOf<String?>(null) }
     var problem by remember { mutableStateOf<String?>(null) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) albums = queryAlbums(ctx.contentResolver)
+        access = if (granted) Access.GRANTED else Access.DENIED
     }
-    val audio = if (Build.VERSION.SDK_INT >= 33) android.Manifest.permission.READ_MEDIA_AUDIO else android.Manifest.permission.READ_EXTERNAL_STORAGE
-    LaunchedEffect(Unit) { permission.launch(audio) }
+    LaunchedEffect(access) {
+        when (access) {
+            Access.ASKING -> permission.launch(audio)
+            Access.GRANTED -> albums = withContext(Dispatchers.IO) { queryAlbums(ctx.contentResolver) }
+            Access.DENIED -> {}
+        }
+    }
+
+    if (access == Access.DENIED) {
+        Column(Modifier.fillMaxWidth().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                "OnTape needs to see your music to record albums onto tape.",
+                textAlign = TextAlign.Center,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button({ permission.launch(audio) }, Modifier.padding(top = 16.dp)) { Text("Grant access") }
+            // Once refused for good, Android only lets the user allow it in settings.
+            TextButton({
+                ctx.startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", ctx.packageName, null))
+                )
+            }) { Text("Open settings") }
+        }
+        return
+    }
+
     OutlinedTextField(
         query, { query = it },
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -240,13 +319,19 @@ fun ImportScreen(onTape: OnTape, onDone: () -> Unit) {
                     scope.launch {
                         runCatching {
                             withContext(Dispatchers.IO) { onTape.importTracks(album.title, album.songs) }
-                        }.onSuccess { onDone() }.onFailure { problem = describe(it) }
+                        }.onSuccess { onDone(recordedMessage(album.title, it)) }.onFailure { problem = describe(it) }
                         recording = null
                     }
                 },
             )
         }
     }
+}
+
+/** Same wording as the desktop app. */
+fun recordedMessage(title: String, tapes: List<RecordedTape>): String = when (tapes.size) {
+    1 -> "Recorded “$title” on a ${tapes[0].cassette.name}"
+    else -> "Recorded “$title” on ${tapes.size} tapes"
 }
 
 data class Album(val title: String, val artist: String, val songs: MutableList<ImportTrack> = mutableListOf())

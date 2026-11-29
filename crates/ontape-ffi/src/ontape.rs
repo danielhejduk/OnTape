@@ -6,13 +6,12 @@ use ontape_core::library;
 use ontape_core::player;
 use ontape_core::session::DeckSession;
 use ontape_core::store::Store;
-use ontape_core::tape::{Direction, TapeId, TrackId};
+use ontape_core::tape::{Direction, Source, TapeId, TrackId};
 use ontape_core::{tape_map, transport};
 
 use crate::error::OnTapeError;
-use crate::types::{
-    AudibleTrack, DeckEvent, DeckStatus, ImportTrack, RecordedTape, TapeMap, TapeSummary, ms,
-};
+use crate::speaker::{self, AudioError, Speaker};
+use crate::types::{DeckEvent, DeckStatus, ImportTrack, RecordedTape, TapeMap, TapeSummary};
 
 type Result<T, E = OnTapeError> = std::result::Result<T, E>;
 
@@ -22,18 +21,22 @@ type Result<T, E = OnTapeError> = std::result::Result<T, E>;
 /// off the main thread.
 #[derive(uniffi::Object)]
 pub struct OnTape {
-    session: Mutex<DeckSession>,
+    session: Arc<Mutex<DeckSession>>,
+    speaker: Mutex<Option<Speaker>>,
+    audio_error: AudioError,
 }
 
 impl OnTape {
     fn with_clock(store: Store, clock: Arc<dyn Clock>) -> Result<OnTape> {
         Ok(OnTape {
-            session: Mutex::new(DeckSession::open(store, 0, clock)?),
+            session: Arc::new(Mutex::new(DeckSession::open(store, 0, clock)?)),
+            speaker: Mutex::new(None),
+            audio_error: AudioError::default(),
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, DeckSession> {
-        self.session.lock().unwrap_or_else(|e| e.into_inner())
+        speaker::lock(&self.session)
     }
 
     fn button(
@@ -177,24 +180,37 @@ impl OnTape {
         self.lock().deck().status().into()
     }
 
-    /// The song that should be heard right now, or `None` for silence (not
-    /// playing, or between songs). Play `path` from `offset_ms`, and seek when
-    /// the player drifts more than `max_drift_ms()` from it.
-    pub fn audible(&self) -> Result<Option<AudibleTrack>> {
+    // Sound
+
+    /// Turns the speaker on or off. While it is on, a thread plays whatever
+    /// song is under the head as the deck plays; it lets go of the audio
+    /// device by itself when there has been nothing to play for a while.
+    pub fn set_audio_enabled(&self, enabled: bool) {
+        let mut speaker = speaker::lock(&self.speaker);
+        if !enabled {
+            // Dropping it stops the thread and waits for it.
+            *speaker = None;
+        } else if speaker.is_none() {
+            match Speaker::start(self.session.clone(), self.audio_error.clone()) {
+                Ok(started) => *speaker = Some(started),
+                Err(e) => *speaker::lock(&self.audio_error) = Some(format!("No sound: {e}")),
+            }
+        }
+    }
+
+    /// What last went wrong with playback, once; `None` if nothing did.
+    pub fn take_audio_error(&self) -> Option<String> {
+        speaker::lock(&self.audio_error).take()
+    }
+
+    /// The title of the song under the head; `None` over blank tape or a
+    /// song without a title.
+    pub fn song_title(&self) -> Option<String> {
         let session = self.lock();
-        let Some((track, offset)) = player::audible(&session.deck().status()) else {
-            return Ok(None);
-        };
-        let path = session
-            .store()
-            .track_path(track)?
-            .ok_or(OnTapeError::NoAudioFile { track_id: track.0 })?;
-        Ok(Some(AudibleTrack {
-            track_id: track.0,
-            path: path_string(path),
-            title: session.store().track_title(track)?,
-            offset_ms: ms(offset),
-        }))
+        match session.deck().status().tape?.source? {
+            Source::Track { track, .. } => session.store().track_title(track).ok().flatten(),
+            Source::Silence => None,
+        }
     }
 
     /// Both sides of the tape in the deck split into songs and silence, for
@@ -221,17 +237,6 @@ impl OnTape {
     pub fn track_title(&self, track_id: u64) -> Result<Option<String>> {
         Ok(self.lock().store().track_title(TrackId(track_id))?)
     }
-
-    pub fn track_path(&self, track_id: u64) -> Result<Option<String>> {
-        let path = self.lock().store().track_path(TrackId(track_id))?;
-        Ok(path.map(path_string))
-    }
-}
-
-fn path_string(path: PathBuf) -> String {
-    path.into_os_string()
-        .into_string()
-        .unwrap_or_else(|p| p.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -327,19 +332,38 @@ mod tests {
     }
 
     #[test]
-    fn audible_follows_the_deck() {
-        let (clock, ontape, id) = ontape();
-        assert_eq!(ontape.audible(), Ok(None));
+    fn speaker_turns_on_and_off() {
+        let (_, ontape, _) = ontape();
+        // Off when it was never on does nothing.
+        ontape.set_audio_enabled(false);
+        // With nothing to play it never opens an audio device, so this works
+        // without one.
+        ontape.set_audio_enabled(true);
+        ontape.set_audio_enabled(true);
+        assert!(speaker::lock(&ontape.speaker).is_some());
+        ontape.set_audio_enabled(false);
+        assert!(speaker::lock(&ontape.speaker).is_none());
+        assert_eq!(ontape.take_audio_error(), None);
+    }
+
+    #[test]
+    fn audio_errors_are_taken_once() {
+        let (_, ontape, _) = ontape();
+        *speaker::lock(&ontape.audio_error) = Some("no audio output".into());
+        assert_eq!(
+            ontape.take_audio_error().as_deref(),
+            Some("no audio output")
+        );
+        assert_eq!(ontape.take_audio_error(), None);
+    }
+
+    #[test]
+    fn names_no_song_over_blank_tape() {
+        let (_, ontape, id) = ontape();
+        assert_eq!(ontape.song_title(), None);
+        // The tape starts with a leader.
         ontape.insert(id).unwrap();
-        ontape.play().unwrap();
-        clock.advance(Duration::from_secs(20));
-        // These tracks were made up, so there is no file to play.
-        assert!(matches!(
-            ontape.audible(),
-            Err(OnTapeError::NoAudioFile { .. })
-        ));
-        ontape.stop().unwrap();
-        assert_eq!(ontape.audible(), Ok(None));
+        assert_eq!(ontape.song_title(), None);
     }
 
     #[test]

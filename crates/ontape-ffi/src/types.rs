@@ -286,17 +286,6 @@ impl From<deck::DeckStatus> for DeckStatus {
     }
 }
 
-/// The song that should be coming out of the speakers, and from where.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct AudibleTrack {
-    pub track_id: u64,
-    /// The audio file to play.
-    pub path: String,
-    pub title: Option<String>,
-    /// Where in the file the head is.
-    pub offset_ms: u64,
-}
-
 /// A song on a tape, as the tape bar shows it.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Song {
@@ -387,9 +376,4 @@ pub fn play_pause(state: DeckState) -> Toggle {
 #[uniffi::export]
 pub fn describe_event(event: DeckEvent) -> String {
     transport::describe(event.into())
-}
-
-#[uniffi::export]
-pub fn max_drift_ms() -> u64 {
-    ms(ontape_core::player::MAX_DRIFT)
 }

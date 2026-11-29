@@ -3,9 +3,10 @@
 
 use std::fmt;
 use std::fs::File;
+use std::io;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use rodio::source::SeekError;
@@ -42,6 +43,33 @@ impl fmt::Display for AudioError {
 
 impl std::error::Error for AudioError {}
 
+/// Where a track's path is a `content://` URI rather than a file (Android's
+/// storage picker hands those out), this opens it.
+type FileOpener = dyn Fn(&str) -> io::Result<File> + Send + Sync;
+
+static FILE_OPENER: RwLock<Option<Box<FileOpener>>> = RwLock::new(None);
+
+/// Sets how `content://` URIs are opened, for the whole process. Without
+/// one, such tracks fail to open.
+pub fn set_file_opener(opener: impl Fn(&str) -> io::Result<File> + Send + Sync + 'static) {
+    *FILE_OPENER.write().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(opener));
+}
+
+/// Opens a track's audio, by the file opener for a `content://` URI and
+/// from the file system otherwise.
+pub(crate) fn open_file(path: &Path) -> io::Result<File> {
+    let Some(uri) = path.to_str().filter(|p| p.starts_with("content://")) else {
+        return File::open(path);
+    };
+    match &*FILE_OPENER.read().unwrap_or_else(|e| e.into_inner()) {
+        Some(open) => open(uri),
+        None => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no way to open content:// URIs here",
+        )),
+    }
+}
+
 fn codecs() -> &'static CodecRegistry {
     static CODECS: OnceLock<CodecRegistry> = OnceLock::new();
     CODECS.get_or_init(|| {
@@ -75,7 +103,7 @@ pub struct FileSource {
 impl FileSource {
     pub fn open(path: &Path) -> Result<FileSource, AudioError> {
         let err = |e| AudioError::Decode(path.to_owned(), e);
-        let file = File::open(path).map_err(|e| AudioError::Open(path.to_owned(), e))?;
+        let file = open_file(path).map_err(|e| AudioError::Open(path.to_owned(), e))?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -245,5 +273,54 @@ impl Source for FileSource {
             _ => 0,
         };
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Writes one second of silence as a 16-bit mono WAV file.
+    fn write_wav(path: &Path) {
+        let rate: u32 = 8_000;
+        let data_len = rate * 2;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(wav.len() + data_len as usize, 0);
+        File::create(path).unwrap().write_all(&wav).unwrap();
+    }
+
+    #[test]
+    fn opens_content_uris_through_the_file_opener() {
+        let dir = std::env::temp_dir().join(format!("ontape-audio-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("song.wav");
+        write_wav(&file);
+
+        // A plain path is read from the file system.
+        let len = FileSource::open(&file).unwrap().len().unwrap();
+        assert_eq!(len, Duration::from_secs(1));
+
+        let target = file.clone();
+        set_file_opener(move |uri| {
+            assert_eq!(uri, "content://media/song/1");
+            File::open(&target)
+        });
+        let source = FileSource::open(Path::new("content://media/song/1")).unwrap();
+        assert_eq!(source.len().unwrap(), Duration::from_secs(1));
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

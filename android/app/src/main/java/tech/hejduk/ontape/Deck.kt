@@ -1,22 +1,21 @@
 package tech.hejduk.ontape
 
-import android.media.MediaPlayer
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
-import ontape.core.AudibleTrack
 import ontape.core.DeckEvent
 import ontape.core.DeckState
 import ontape.core.DeckStatus
-import ontape.core.Direction
 import ontape.core.OnTape
 import ontape.core.OnTapeException
-import ontape.core.maxDriftMs
-import kotlin.math.abs
+import ontape.core.describeEvent
 
+/**
+ * The deck as the UI and the playback service see it. Sound comes from the
+ * core's own speaker thread, which follows the deck by itself; this only
+ * presses buttons and keeps [status] fresh.
+ */
 class Deck(private val onTape: OnTape) {
-    private val speaker = Speaker()
-
     var status: DeckStatus by mutableStateOf(onTape.status())
     var title: String? by mutableStateOf(null)
     var song: String? by mutableStateOf(null)
@@ -40,7 +39,8 @@ class Deck(private val onTape: OnTape) {
         listeners -= listener
     }
 
-    fun releaseSpeaker() = speaker.release()
+    /** Stops the speaker thread; it starts again with the tape. */
+    fun releaseSpeaker() = onTape.setAudioEnabled(false)
 
     init {
         refresh()
@@ -66,12 +66,6 @@ class Deck(private val onTape: OnTape) {
         refresh()
     }
 
-    fun pause() {
-        if (status.state != DeckState.Empty) runCatching { onTape.stop() }
-        refresh()
-        speaker.release()
-    }
-
     private fun press(button: (OnTape) -> Unit) {
         message = runCatching { button(onTape) }.exceptionOrNull()?.let(::describe)
         refresh()
@@ -84,65 +78,19 @@ class Deck(private val onTape: OnTape) {
             titledTape = tape?.id
             title = tape?.let { runCatching { onTape.tapeTitle(it.id) }.getOrNull() }
         }
-        runCatching {
-            val track = onTape.audible()
-            song = track?.title
-            speaker.follow(track)
-        }.onFailure { message = describe(it) }
+        song = onTape.songTitle()
+        if (moving) onTape.setAudioEnabled(true)
+        onTape.takeAudioError()?.let { message = it }
         listeners.toList().forEach { it() }
     }
 }
 
-private class Speaker {
-    private val maxDrift = maxDriftMs().toLong()
-    private var player: MediaPlayer? = null
-    private var path: String? = null
-
-    fun follow(track: AudibleTrack?) {
-        if (track == null) {
-            player?.takeIf { it.isPlaying }?.pause()
-            return
-        }
-        val offset = track.offsetMs.toLong()
-        val p = player?.takeIf { path == track.path } ?: load(track.path)
-        if (p.isPlaying) {
-            if (abs(p.currentPosition - offset) > maxDrift) p.seekTo(offset, MediaPlayer.SEEK_CLOSEST)
-        } else if (offset + maxDrift < p.duration) {
-            p.seekTo(offset, MediaPlayer.SEEK_CLOSEST)
-            p.start()
-        }
-    }
-
-    private fun load(path: String): MediaPlayer {
-        release()
-        val p = MediaPlayer()
-        try {
-            p.setDataSource(path)
-            p.prepare()
-        } catch (e: Exception) {
-            p.release()
-            throw e
-        }
-        player = p
-        this.path = path
-        return p
-    }
-
-    fun release() {
-        player?.release()
-        player = null
-        path = null
-    }
-}
-
-fun describe(event: DeckEvent): String = when (event) {
-    is DeckEvent.EndOfSide -> "End of side ${event.side}. Flip the tape to carry on."
-    is DeckEvent.WindFinished -> if (event.direction == Direction.FORWARD) "Fast-forwarded to the end" else "Rewound to the start"
-}
+fun describe(event: DeckEvent): String = describeEvent(event)
 
 fun describe(e: Throwable): String = when (e) {
     is OnTapeException.DeckEmpty -> "No tape in the deck"
     is OnTapeException.TapeInDeck -> "Eject the tape first"
+    is OnTapeException.NoAudioFile -> "This song's file is missing. Was it moved or deleted?"
     is OnTapeException.Storage -> e.reason
     is OnTapeException.Import -> e.reason
     else -> e.message?.takeIf { it.isNotBlank() } ?: e.toString()

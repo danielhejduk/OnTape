@@ -33,14 +33,6 @@ class PlaybackService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val onDeckChange: () -> Unit = { update() }
 
-    /** Keeps the tape turning while the app is in the background. */
-    private val ticker = object : Runnable {
-        override fun run() {
-            if (deck.moving) deck.tick()
-            handler.postDelayed(this, TICK_MS)
-        }
-    }
-
     private lateinit var session: MediaSession
     private lateinit var notifications: NotificationManager
     private lateinit var audio: AudioManager
@@ -92,7 +84,6 @@ class PlaybackService : Service() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         deck.addListener(onDeckChange)
-        handler.post(ticker)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -327,7 +318,6 @@ class PlaybackService : Service() {
         private const val CHANNEL = "playback"
         private const val NOTIFICATION_ID = 1
         private const val RESYNC_MS = 1000L
-        private const val TICK_MS = 100L
         private const val WAKE_LOCK_TIMEOUT_MS = 2 * 60 * 60 * 1000L
 
         private const val ACTION_START = "tech.hejduk.ontape.START"
