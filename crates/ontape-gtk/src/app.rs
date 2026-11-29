@@ -8,6 +8,8 @@ use ontape_core::library::{self, RecordedTape, ScannedAlbum};
 use ontape_core::player::Player;
 use ontape_core::session::{self, DeckSession};
 use ontape_core::tape::{Cassette, Direction, Recording, Side, Source, Tape, TapeId, TrackId};
+use ontape_core::tape_map::TapeMap;
+use ontape_core::transport::{self, Toggle, WindAction, side_name};
 use relm4::adw::prelude::*;
 use relm4::factory::FactoryVecDeque;
 use relm4::gtk::{gdk, gio, glib};
@@ -18,8 +20,6 @@ use crate::cassette_widget::CassetteWidget;
 use crate::mpris::{self, MprisSlot, NowPlaying};
 use crate::shelf::{ShelfRow, ShelfRowMsg, ShelfRowOutput};
 use crate::tape_bar::TapeBar;
-use crate::tape_map::TapeMap;
-use crate::transport::{self, Toggle, WindAction, side_name};
 
 const TICK: Duration = Duration::from_millis(50);
 

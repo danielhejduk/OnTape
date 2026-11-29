@@ -6,12 +6,11 @@ use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use ontape_core::tape::Side;
+use ontape_core::tape_map::TapeMap;
+use ontape_core::transport::{fmt_time, side_name};
 use relm4::gtk::prelude::*;
 use relm4::gtk::subclass::prelude::*;
 use relm4::gtk::{self, gdk, glib, graphene, gsk};
-
-use crate::tape_map::TapeMap;
-use crate::transport::{fmt_time, side_name};
 
 /// Room left at each end so the head line isn't cut off there.
 const INSET: f32 = 2.0;

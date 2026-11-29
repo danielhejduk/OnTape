@@ -25,7 +25,9 @@ impl fmt::Display for OnTapeError {
             OnTapeError::NotPlaying => DeckError::NotPlaying.fmt(f),
             OnTapeError::TapeNotFound { id } => write!(f, "no tape #{id}"),
             OnTapeError::TapeInDeck { id } => write!(f, "tape #{id} is in the deck"),
-            OnTapeError::NoAudioFile { track_id } => write!(f, "track {track_id} has no audio file"),
+            OnTapeError::NoAudioFile { track_id } => {
+                write!(f, "track {track_id} has no audio file")
+            }
             OnTapeError::Storage { reason } | OnTapeError::Import { reason } => f.write_str(reason),
         }
     }
@@ -69,7 +71,7 @@ impl From<LibraryError> for OnTapeError {
             LibraryError::Store(e) => e.into(),
             e => OnTapeError::Import {
                 reason: e.to_string(),
-            }
+            },
         }
     }
 }

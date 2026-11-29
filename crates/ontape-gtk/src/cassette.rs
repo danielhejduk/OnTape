@@ -21,12 +21,11 @@
 use std::f64::consts::TAU;
 
 use ontape_core::deck::TapeStatus;
-use ontape_core::tape::{Reels, Side};
+use ontape_core::tape::Side;
+use ontape_core::transport::side_name;
 use relm4::gtk::cairo::{self, Context, FontSlant, FontWeight, LinearGradient};
 use relm4::gtk::prelude::*;
 use relm4::gtk::{gdk, glib, graphene, gsk};
-
-use crate::transport::side_name;
 
 /// Size of a compact cassette, in millimetres.
 const WIDTH: f64 = 100.4;
@@ -105,21 +104,11 @@ impl CassetteView {
             },
             reels: ReelsView {
                 radii: (status.reel_radii.0 * 1000.0, status.reel_radii.1 * 1000.0),
-                angles: reel_angles(status),
+                angles: status.reel_angles(),
                 speed: status.speed,
             },
         }
     }
-}
-
-/// How far each hub has turned, worked out from the tape on it rather than
-/// added up frame by frame: the right reel holds what has been played, the
-/// left reel the rest. Both turn the same way as the tape moves forward.
-pub fn reel_angles(status: &TapeStatus) -> (f64, f64) {
-    let reels = Reels::for_cassette(status.cassette);
-    let left = -TAU * reels.reel_turns(status.side_len.saturating_sub(status.position));
-    let right = TAU * reels.reel_turns(status.position);
-    (left, right)
 }
 
 /// Where the cassette sits in a widget, in pixels.
@@ -624,7 +613,7 @@ fn fit_text(cr: &Context, text: &str, max_width: f64) -> Result<String, cairo::E
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ontape_core::tape::{Cassette, TapeId};
+    use ontape_core::tape::{Cassette, Reels, TapeId};
     use std::time::Duration;
 
     /// [`super::scene`], safe to call without initialising GTK.
@@ -655,26 +644,6 @@ mod tests {
             source: None,
             reel_radii: reels.reel_radii(position),
         }
-    }
-
-    #[test]
-    fn reels_start_unturned_on_the_right_and_both_turn_forward() {
-        let start = reel_angles(&status(Duration::ZERO));
-        assert_eq!(start.1, 0.0);
-        let later = reel_angles(&status(Duration::from_secs(60)));
-        assert!(
-            later.0 > start.0 && later.1 > start.1,
-            "{start:?} → {later:?}"
-        );
-    }
-
-    #[test]
-    fn an_empty_reel_turns_faster_than_a_full_one() {
-        // Over the first minute of play the right reel is nearly empty and
-        // turns more than the full left reel.
-        let start = reel_angles(&status(Duration::ZERO));
-        let later = reel_angles(&status(Duration::from_secs(60)));
-        assert!(later.1 - start.1 > later.0 - start.0);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use ontape_core::{deck, library, store, tape};
+use ontape_core::{deck, library, store, tape, tape_map, transport};
 
 pub(crate) fn ms(d: Duration) -> u64 {
     d.as_millis().try_into().unwrap_or(u64::MAX)
@@ -21,6 +21,15 @@ impl From<tape::Side> for Side {
     }
 }
 
+impl From<Side> for tape::Side {
+    fn from(s: Side) -> Self {
+        match s {
+            Side::A => tape::Side::A,
+            Side::B => tape::Side::B,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum Direction {
     Forward,
@@ -32,6 +41,15 @@ impl From<tape::Direction> for Direction {
         match d {
             tape::Direction::Forward => Direction::Forward,
             tape::Direction::Backward => Direction::Backward,
+        }
+    }
+}
+
+impl From<Direction> for tape::Direction {
+    fn from(d: Direction) -> Self {
+        match d {
+            Direction::Forward => tape::Direction::Forward,
+            Direction::Backward => tape::Direction::Backward,
         }
     }
 }
@@ -101,6 +119,18 @@ impl From<deck::DeckState> for DeckState {
     }
 }
 
+impl From<DeckState> for deck::DeckState {
+    fn from(s: DeckState) -> Self {
+        match s {
+            DeckState::Empty => deck::DeckState::Empty,
+            DeckState::Stopped => deck::DeckState::Stopped,
+            DeckState::Playing => deck::DeckState::Playing,
+            DeckState::Winding { direction } => deck::DeckState::Winding(direction.into()),
+            DeckState::Cueing { direction } => deck::DeckState::Cueing(direction.into()),
+        }
+    }
+}
+
 /// Something the deck did by itself, returned by `tick`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum DeckEvent {
@@ -117,6 +147,17 @@ impl From<deck::DeckEvent> for DeckEvent {
             deck::DeckEvent::WindFinished(d) => DeckEvent::WindFinished {
                 direction: d.into(),
             },
+        }
+    }
+}
+
+impl From<DeckEvent> for deck::DeckEvent {
+    fn from(e: DeckEvent) -> Self {
+        match e {
+            DeckEvent::EndOfSide { side } => deck::DeckEvent::EndOfSide(side.into()),
+            DeckEvent::WindFinished { direction } => {
+                deck::DeckEvent::WindFinished(direction.into())
+            }
         }
     }
 }
@@ -182,7 +223,6 @@ pub struct RecordedTape {
 
 impl From<library::RecordedTape> for RecordedTape {
     fn from(t: library::RecordedTape) -> Self {
-        let count = |n: usize| n.try_into().unwrap_or(u32::MAX);
         RecordedTape {
             id: t.id.0,
             title: t.title,
@@ -208,6 +248,9 @@ pub struct TapeStatus {
     /// Radii of the tape packs on the left and right reels, for drawing.
     pub left_reel_radius: f64,
     pub right_reel_radius: f64,
+    /// How far the left and right hubs have turned, in radians, for drawing.
+    pub left_hub_angle: f64,
+    pub right_hub_angle: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -223,16 +266,21 @@ impl From<deck::DeckStatus> for DeckStatus {
         DeckStatus {
             state: s.state.into(),
             counter: s.counter,
-            tape: s.tape.map(|t| TapeStatus {
-                id: t.id.0,
-                cassette: t.cassette.into(),
-                facing: t.facing.into(),
-                position_ms: ms(t.position),
-                side_len_ms: ms(t.side_len),
-                speed: t.speed,
-                source: t.source.map(Into::into),
-                left_reel_radius: t.reel_radii.0,
-                right_reel_radius: t.reel_radii.1,
+            tape: s.tape.map(|t| {
+                let (left_hub_angle, right_hub_angle) = t.reel_angles();
+                TapeStatus {
+                    id: t.id.0,
+                    cassette: t.cassette.into(),
+                    facing: t.facing.into(),
+                    position_ms: ms(t.position),
+                    side_len_ms: ms(t.side_len),
+                    speed: t.speed,
+                    source: t.source.map(Into::into),
+                    left_reel_radius: t.reel_radii.0,
+                    right_reel_radius: t.reel_radii.1,
+                    left_hub_angle,
+                    right_hub_angle,
+                }
             }),
         }
     }
@@ -247,6 +295,98 @@ pub struct AudibleTrack {
     pub title: Option<String>,
     /// Where in the file the head is.
     pub offset_ms: u64,
+}
+
+/// A song on a tape, as the tape bar shows it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Song {
+    /// 1, 2, … on its side.
+    pub number: u32,
+    pub track_id: u64,
+    pub title: Option<String>,
+}
+
+/// A stretch of one side: a song, or silence (leader, gap, blank tape).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Span {
+    pub start_ms: u64,
+    pub len_ms: u64,
+    pub song: Option<Song>,
+}
+
+/// Both sides of a tape split into songs and silence, for the tape bar.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct TapeMap {
+    pub side_len_ms: u64,
+    pub side_a: Vec<Span>,
+    pub side_b: Vec<Span>,
+}
+
+impl From<&tape_map::TapeMap> for TapeMap {
+    fn from(map: &tape_map::TapeMap) -> Self {
+        let side = |side| {
+            map.spans(side)
+                .iter()
+                .map(|span| Span {
+                    start_ms: ms(span.start),
+                    len_ms: ms(span.len),
+                    song: span.song.as_ref().map(|song| Song {
+                        number: count(song.number),
+                        track_id: song.track.0,
+                        title: song.title.clone(),
+                    }),
+                })
+                .collect()
+        };
+        TapeMap {
+            side_len_ms: ms(map.side_len()),
+            side_a: side(tape::Side::A),
+            side_b: side(tape::Side::B),
+        }
+    }
+}
+
+fn count(n: usize) -> u32 {
+    n.try_into().unwrap_or(u32::MAX)
+}
+
+/// What pressing ◀◀ or ▶▶ does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum WindAction {
+    /// Fast-forward or rewind; pressing again stops.
+    Wind,
+    /// While playing: cue or review until the button is let go.
+    Cue,
+}
+
+/// What a play/pause toggle (media key, headset button) does. A tape has
+/// no pause, so "pause" stops it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum Toggle {
+    Play,
+    Stop,
+}
+
+#[uniffi::export]
+pub fn wind_press(state: DeckState) -> WindAction {
+    match transport::wind_press(state.into()) {
+        transport::WindAction::Wind => WindAction::Wind,
+        transport::WindAction::Cue => WindAction::Cue,
+    }
+}
+
+#[uniffi::export]
+pub fn play_pause(state: DeckState) -> Toggle {
+    match transport::play_pause(state.into()) {
+        transport::Toggle::Play => Toggle::Play,
+        transport::Toggle::Stop => Toggle::Stop,
+    }
+}
+
+/// What to tell the listener about something the deck did by itself.
+#[uniffi::export]
+pub fn describe_event(event: DeckEvent) -> String {
+    transport::describe(event.into())
 }
 
 #[uniffi::export]

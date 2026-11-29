@@ -1,10 +1,10 @@
 //! What the progress bar under the cassette shows: both sides of the tape
 //! laid end to end (A on the left half, B on the right), split into songs and
-//! silence. Kept free of GTK so it can be tested.
+//! silence. Shared by the apps so they all draw the same tape.
 
 use std::time::Duration;
 
-use ontape_core::tape::{Side, Source, Tape, TrackId};
+use crate::tape::{Side, Source, Tape, TrackId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Song {
@@ -58,6 +58,11 @@ impl TapeMap {
         }
     }
 
+    /// Length of one side.
+    pub fn side_len(&self) -> Duration {
+        self.side_len
+    }
+
     pub fn spans(&self, side: Side) -> &[Span] {
         &self.sides[index(side)]
     }
@@ -99,8 +104,8 @@ fn index(side: Side) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tape::{Cassette, LayoutOptions, TrackInfo, layout_album};
     use crate::transport::song_number;
-    use ontape_core::tape::{Cassette, LayoutOptions, TrackInfo, layout_album};
 
     fn tape() -> Tape {
         let tracks = [(1, 60), (2, 60), (3, 600)].map(|(id, secs)| TrackInfo {
@@ -146,6 +151,7 @@ mod tests {
     fn lays_side_b_after_side_a() {
         let map = map();
         let len = tape().side_len();
+        assert_eq!(map.side_len(), len);
         assert_eq!(map.fraction(Side::A, Duration::ZERO), 0.0);
         assert_eq!(map.fraction(Side::A, len), 0.5);
         assert_eq!(map.fraction(Side::B, Duration::ZERO), 0.5);

@@ -1,9 +1,10 @@
+use std::f64::consts::TAU;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::clock::Clock;
-use crate::tape::{Cassette, Counter, Direction, Side, Source, Tape, TapeId, Wind};
+use crate::tape::{Cassette, Counter, Direction, Reels, Side, Source, Tape, TapeId, Wind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeckState {
@@ -59,6 +60,19 @@ pub struct TapeStatus {
     pub speed: f64,
     pub source: Option<Source>,
     pub reel_radii: (f64, f64),
+}
+
+impl TapeStatus {
+    /// How far each hub has turned (left, right), in radians, worked out from
+    /// the tape on it rather than added up frame by frame: the right reel
+    /// holds what has been played, the left reel the rest. Both turn the same
+    /// way as the tape moves forward.
+    pub fn reel_angles(&self) -> (f64, f64) {
+        let reels = Reels::for_cassette(self.cassette);
+        let left = -TAU * reels.reel_turns(self.side_len.saturating_sub(self.position));
+        let right = TAU * reels.reel_turns(self.position);
+        (left, right)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -575,5 +589,39 @@ mod tests {
                 offset: Duration::from_secs(10)
             })
         );
+    }
+
+    fn tape_status(position: Duration) -> TapeStatus {
+        let cassette = Cassette::C60;
+        TapeStatus {
+            id: TapeId(1),
+            cassette,
+            facing: Side::A,
+            position,
+            side_len: cassette.side_len(),
+            speed: 1.0,
+            source: None,
+            reel_radii: Reels::for_cassette(cassette).reel_radii(position),
+        }
+    }
+
+    #[test]
+    fn reels_start_unturned_on_the_right_and_both_turn_forward() {
+        let start = tape_status(Duration::ZERO).reel_angles();
+        assert_eq!(start.1, 0.0);
+        let later = tape_status(Duration::from_secs(60)).reel_angles();
+        assert!(
+            later.0 > start.0 && later.1 > start.1,
+            "{start:?} → {later:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_reel_turns_faster_than_a_full_one() {
+        // Over the first minute of play the right reel is nearly empty and
+        // turns more than the full left reel.
+        let start = tape_status(Duration::ZERO).reel_angles();
+        let later = tape_status(Duration::from_secs(60)).reel_angles();
+        assert!(later.1 - start.1 > later.0 - start.0);
     }
 }

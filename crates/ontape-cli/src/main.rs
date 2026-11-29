@@ -13,7 +13,8 @@ use ontape_core::library::{self, RecordedTape};
 use ontape_core::player::Player;
 use ontape_core::session::{DeckSession, SessionError};
 use ontape_core::store::{self, Store};
-use ontape_core::tape::{Cassette, Direction, Side, Source, Tape, TapeId, TapeKind};
+use ontape_core::tape::{Cassette, Direction, Source, Tape, TapeId, TapeKind};
+use ontape_core::transport::{fmt_time, side_name, song_number};
 
 use clap::{Parser, Subcommand};
 
@@ -414,15 +415,6 @@ fn status_line(s: &DeckSession) -> String {
     )
 }
 
-fn song_number(tape: &Tape, side: Side, position: Duration) -> usize {
-    tape.recording(side)
-        .segments()
-        .iter()
-        .take_while(|seg| seg.start <= position)
-        .filter(|seg| matches!(seg.source, Source::Track { .. }))
-        .count()
-}
-
 fn describe(event: DeckEvent) -> String {
     match event {
         DeckEvent::EndOfSide(side) => format!(
@@ -432,18 +424,6 @@ fn describe(event: DeckEvent) -> String {
         DeckEvent::WindFinished(Direction::Forward) => "fast-forward reached the end".to_owned(),
         DeckEvent::WindFinished(Direction::Backward) => "rewound to the start".to_owned(),
     }
-}
-
-fn side_name(side: Side) -> &'static str {
-    match side {
-        Side::A => "A",
-        Side::B => "B",
-    }
-}
-
-fn fmt_time(d: Duration) -> String {
-    let secs = d.as_secs();
-    format!("{}:{:02}", secs / 60, secs % 60)
 }
 
 fn parse_len(text: &str) -> Result<Duration, String> {

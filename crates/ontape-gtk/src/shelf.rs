@@ -2,11 +2,10 @@
 
 use ontape_core::store::TapeSummary;
 use ontape_core::tape::TapeId;
+use ontape_core::transport::{fmt_time, side_name};
 use relm4::adw::prelude::*;
 use relm4::factory::{DynamicIndex, FactoryComponent, FactorySender};
 use relm4::{adw, gtk};
-
-use crate::transport::{fmt_time, side_name};
 
 #[derive(Debug)]
 pub struct ShelfRow {

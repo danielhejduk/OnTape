@@ -1,10 +1,10 @@
-//! Decisions and wording behind the deck's buttons, kept free of GTK so they
-//! can be tested.
+//! Decisions and wording behind the deck's buttons, shared by the apps so a
+//! button does the same thing everywhere.
 
 use std::time::Duration;
 
-use ontape_core::deck::{DeckEvent, DeckState};
-use ontape_core::tape::{Direction, Side, Source, Tape};
+use crate::deck::{DeckEvent, DeckState};
+use crate::tape::{Direction, Side, Source, Tape};
 
 /// What pressing ◀◀ or ▶▶ does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +73,7 @@ pub fn song_number(tape: &Tape, side: Side, position: Duration) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ontape_core::tape::{LayoutOptions, TrackId, TrackInfo, layout_album};
+    use crate::tape::{LayoutOptions, TrackId, TrackInfo, layout_album};
 
     #[test]
     fn wind_buttons_cue_only_while_playing() {

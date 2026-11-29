@@ -7,9 +7,12 @@ use ontape_core::player;
 use ontape_core::session::DeckSession;
 use ontape_core::store::Store;
 use ontape_core::tape::{Direction, TapeId, TrackId};
+use ontape_core::{tape_map, transport};
 
 use crate::error::OnTapeError;
-use crate::types::{AudibleTrack, DeckEvent, DeckStatus, ImportTrack, RecordedTape, TapeSummary, ms};
+use crate::types::{
+    AudibleTrack, DeckEvent, DeckStatus, ImportTrack, RecordedTape, TapeMap, TapeSummary, ms,
+};
 
 type Result<T, E = OnTapeError> = std::result::Result<T, E>;
 
@@ -89,13 +92,19 @@ impl OnTape {
     /// Records these audio files, in this order, onto one or more album tapes
     /// titled `title`. A track without a title is named after its file. Slow:
     /// reads every file first, and records nothing if any of them is bad.
-    pub fn import_tracks(&self, title: String, tracks: Vec<ImportTrack>) -> Result<Vec<RecordedTape>> {
+    pub fn import_tracks(
+        &self,
+        title: String,
+        tracks: Vec<ImportTrack>,
+    ) -> Result<Vec<RecordedTape>> {
         let mut files = Vec::with_capacity(tracks.len());
         for track in tracks {
             let path = PathBuf::from(track.path);
             let len = player::probe_len(&path).map_err(library::LibraryError::from)?;
             let title = track.title.unwrap_or_else(|| {
-                path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+                path.file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
             });
             files.push(library::ScannedFile { path, title, len });
         }
@@ -188,6 +197,27 @@ impl OnTape {
         }))
     }
 
+    /// Both sides of the tape in the deck split into songs and silence, for
+    /// the tape bar; `None` when the deck is empty.
+    pub fn tape_map(&self) -> Option<TapeMap> {
+        let session = self.lock();
+        let (_, tape) = session.deck().tape()?;
+        let map = tape_map::TapeMap::new(tape, |track| {
+            session.store().track_title(track).ok().flatten()
+        });
+        Some((&map).into())
+    }
+
+    /// Which song on the side (1, 2, …) is under the head, or 0 before the
+    /// first one; `None` when the deck is empty.
+    pub fn song_number(&self) -> Option<u32> {
+        let session = self.lock();
+        let (_, tape) = session.deck().tape()?;
+        let status = session.deck().status().tape?;
+        let number = transport::song_number(tape, status.facing, status.position);
+        Some(number.try_into().unwrap_or(u32::MAX))
+    }
+
     pub fn track_title(&self, track_id: u64) -> Result<Option<String>> {
         Ok(self.lock().store().track_title(TrackId(track_id))?)
     }
@@ -211,7 +241,10 @@ mod tests {
     use ontape_core::clock::ManualClock;
 
     use super::*;
-    use crate::types::{DeckState, Side, Source};
+    use crate::types::{
+        DeckState, Direction, Side, Source, Toggle, WindAction, describe_event, play_pause,
+        wind_press,
+    };
 
     fn ontape() -> (Arc<ManualClock>, OnTape, i64) {
         let clock = Arc::new(ManualClock::new());
@@ -317,5 +350,64 @@ mod tests {
             Err(OnTapeError::Import { .. })
         ));
     }
-}
 
+    #[test]
+    fn maps_the_tape_in_the_deck() {
+        let (_, ontape, id) = ontape();
+        assert_eq!(ontape.tape_map(), None);
+        ontape.insert(id).unwrap();
+        let map = ontape.tape_map().unwrap();
+        assert_eq!(map.side_len_ms, ontape.status().tape.unwrap().side_len_ms);
+        let songs: Vec<_> = map.side_a.iter().filter_map(|s| s.song.as_ref()).collect();
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].number, 1);
+        assert!(
+            map.side_a[0].song.is_none(),
+            "the tape starts with a leader"
+        );
+        assert!(map.side_b.iter().all(|s| s.song.is_none()));
+    }
+
+    #[test]
+    fn counts_the_song_under_the_head() {
+        let (clock, ontape, id) = ontape();
+        assert_eq!(ontape.song_number(), None);
+        ontape.insert(id).unwrap();
+        assert_eq!(ontape.song_number(), Some(0));
+        ontape.play().unwrap();
+        clock.advance(Duration::from_secs(20));
+        ontape.tick().unwrap();
+        assert_eq!(ontape.song_number(), Some(1));
+    }
+
+    #[test]
+    fn hubs_turn_as_the_tape_plays() {
+        let (clock, ontape, id) = ontape();
+        ontape.insert(id).unwrap();
+        let start = ontape.status().tape.unwrap();
+        assert_eq!(start.right_hub_angle, 0.0);
+        ontape.play().unwrap();
+        clock.advance(Duration::from_secs(20));
+        ontape.tick().unwrap();
+        let later = ontape.status().tape.unwrap();
+        assert!(later.left_hub_angle > start.left_hub_angle);
+        assert!(later.right_hub_angle > start.right_hub_angle);
+    }
+
+    #[test]
+    fn buttons_decide_like_the_other_apps() {
+        assert_eq!(wind_press(DeckState::Playing), WindAction::Cue);
+        assert_eq!(wind_press(DeckState::Stopped), WindAction::Wind);
+        assert_eq!(play_pause(DeckState::Playing), Toggle::Stop);
+        assert_eq!(
+            play_pause(DeckState::Winding {
+                direction: Direction::Forward
+            }),
+            Toggle::Play
+        );
+        assert_eq!(
+            describe_event(DeckEvent::EndOfSide { side: Side::B }),
+            "End of side B. Flip the tape to carry on."
+        );
+    }
+}
