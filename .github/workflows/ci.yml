@@ -66,3 +66,18 @@ jobs:
             libasound2-dev cmake pkg-config
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked -p ontape-cli
+
+  android:
+    name: Build Android APK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-android
+      - name: Build and unit test
+        working-directory: android
+        run: ./gradlew assembleDebug testDebugUnitTest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ontape-android-debug
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

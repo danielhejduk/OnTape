@@ -24,8 +24,8 @@ android {
         applicationId = "tech.hejduk.ontape"
         minSdk = 30
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = providers.gradleProperty("ontape.versionCode").orNull?.toInt() ?: 1
+        versionName = providers.gradleProperty("ontape.versionName").orNull ?: "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -34,8 +34,21 @@ android {
         ndk { abiFilters += rustAbis }
     }
 
+    val keystore = providers.environmentVariable("ONTAPE_KEYSTORE").orNull
+    if (keystore != null) {
+        signingConfigs.create("release") {
+            val password = providers.environmentVariable("ONTAPE_KEYSTORE_PASSWORD").orNull
+            storeFile = file(keystore)
+            storePassword = password
+            keyAlias = providers.environmentVariable("ONTAPE_KEY_ALIAS").orNull
+            keyPassword = providers.environmentVariable("ONTAPE_KEY_PASSWORD").orNull
+                ?.takeIf { it.isNotEmpty() } ?: password
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("release")
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
