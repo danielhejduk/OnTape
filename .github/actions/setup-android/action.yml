@@ -37,7 +37,7 @@ runs:
           exit 1
         fi
         echo "Installing NDK $ndk"
-        yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk" > /dev/null
+        (yes 2>/dev/null || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk" > /dev/null
     - uses: Swatinem/rust-cache@v2
       with:
         key: android
