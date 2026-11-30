@@ -10,7 +10,7 @@ use crate::deck::Deck;
 use crate::tape::{Cassette, Recording, Side, Source, Tape, TapeError, TapeId, TapeKind, TrackId};
 
 const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS tapes (
+CREATE TABLE tapes (
     id        INTEGER PRIMARY KEY,
     title     TEXT    NOT NULL,
     kind      TEXT    NOT NULL CHECK (kind IN ('album', 'mixtape')),
@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS tapes (
     head_ns   INTEGER NOT NULL,
     facing    TEXT    NOT NULL CHECK (facing IN ('A', 'B'))
 );
-CREATE TABLE IF NOT EXISTS segments (
+CREATE TABLE segments (
     tape_id   INTEGER NOT NULL REFERENCES tapes(id) ON DELETE CASCADE,
     side      INTEGER NOT NULL CHECK (side IN (0, 1)),
     idx       INTEGER NOT NULL,
@@ -27,18 +27,22 @@ CREATE TABLE IF NOT EXISTS segments (
     offset_ns INTEGER NOT NULL,
     PRIMARY KEY (tape_id, side, idx)
 );
-CREATE TABLE IF NOT EXISTS tracks (
+CREATE TABLE tracks (
     id        INTEGER PRIMARY KEY,
     title     TEXT    NOT NULL,
     path      TEXT    NOT NULL
 );
-CREATE TABLE IF NOT EXISTS decks (
+CREATE TABLE decks (
     slot          INTEGER PRIMARY KEY,
     tape_id       INTEGER REFERENCES tapes(id) ON DELETE SET NULL,
     counter_gear  REAL    NOT NULL,
     counter_value REAL    NOT NULL
 );
 ";
+
+/// The library's layout, kept in `PRAGMA user_version`. A database stamped
+/// with any other number was made by another version of OnTape.
+const FORMAT: i64 = 1;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -69,6 +73,7 @@ impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             StoreError::Sqlite(e) => Some(e),
+            StoreError::Io(_, e) => Some(e),
             _ => None,
         }
     }
@@ -117,6 +122,15 @@ pub fn default_db_path() -> Result<PathBuf> {
 
 pub struct Store {
     conn: Connection,
+    /// Where an unreadable library was moved before a new one was started.
+    set_aside: Option<PathBuf>,
+}
+
+/// What is at a database path before it is opened.
+enum Found {
+    Nothing,
+    Ours,
+    Foreign,
 }
 
 impl Store {
@@ -129,39 +143,79 @@ impl Store {
         Store::open(path)
     }
 
+    /// Opens the library at `path`. A file made by another version of OnTape
+    /// (or not a library at all) is renamed to `<path>.old` and a new one started.
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
+        let path = path.as_ref();
+        let set_aside = match found_at(path)? {
+            Found::Nothing | Found::Ours => None,
+            Found::Foreign => Some(set_aside(path)?),
+        };
         let conn = Connection::open(path)?;
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
-        Store::init(conn)
+        let mut store = Store::init(conn)?;
+        store.set_aside = set_aside;
+        Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Store> {
         Store::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Store> {
+    fn init(mut conn: Connection) -> Result<Store> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        conn.execute_batch(SCHEMA)?;
-        Ok(Store { conn })
+        let format: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if format != FORMAT {
+            let tx = conn.transaction()?;
+            tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(&format!("PRAGMA user_version = {FORMAT};"))?;
+            tx.commit()?;
+        }
+        Ok(Store {
+            conn,
+            set_aside: None,
+        })
+    }
+
+    /// Where an unreadable library was moved when this one was opened.
+    pub fn set_aside(&self) -> Option<&Path> {
+        self.set_aside.as_deref()
+    }
+
+    /// A sentence telling the user their old library was moved aside, if it was.
+    pub fn set_aside_notice(&self) -> Option<String> {
+        self.set_aside.as_ref().map(|path| {
+            format!(
+                "This library was made by another version of OnTape. It was set aside as {} and a new one started.",
+                path.display()
+            )
+        })
     }
 
     // Tapes
     pub fn add_tape(&mut self, title: &str, tape: &Tape) -> Result<TapeId> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO tapes (title, kind, cassette, head_ns, facing) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                title,
-                kind_to_sql(tape.kind()),
-                tape.cassette().total_minutes() as i64,
-                to_ns(tape.head()),
-                side_to_sql(tape.facing())
-            ],
-        )?;
-        let id = TapeId(tx.last_insert_rowid());
-        insert_segments(&tx, id, tape)?;
+        let id = insert_tape(&tx, title, tape)?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Adds an album's tracks and the tapes it was recorded onto, all or nothing.
+    pub fn add_album(
+        &mut self,
+        tracks: &[NewTrack<'_>],
+        tapes: &[(String, Tape)],
+    ) -> Result<Vec<TapeId>> {
+        let tx = self.conn.transaction()?;
+        for track in tracks {
+            insert_track(&tx, track.id, track.title, track.path)?;
+        }
+        let ids = tapes
+            .iter()
+            .map(|(title, tape)| insert_tape(&tx, title, tape))
+            .collect::<Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok(ids)
     }
 
     pub fn update_tape(&mut self, id: TapeId, tape: &Tape) -> Result<()> {
@@ -299,7 +353,8 @@ impl Store {
         }
         Ok(tapes)
     }
-    pub fn delete_tape(&self, id: TapeId) -> Result<()> {
+
+    pub(crate) fn delete_tape(&self, id: TapeId) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         let changed = tx.execute("DELETE FROM tapes WHERE id = ?1", params![id.0])?;
         if changed == 0 {
@@ -325,14 +380,7 @@ impl Store {
     }
     /// Records where the audio for `id` lives, replacing any earlier entry.
     pub fn add_track(&self, id: TrackId, title: &str, path: &Path) -> Result<()> {
-        let path = path
-            .to_str()
-            .ok_or_else(|| corrupt("track path is not valid UTF-8"))?;
-        self.conn.execute(
-            "INSERT INTO tracks (id, title, path) VALUES (?1, ?2, ?3)",
-            params![track_to_sql(id)?, title, path],
-        )?;
-        Ok(())
+        insert_track(&self.conn, id, title, path)
     }
 
     /// The audio file for `id`, or `None` for tracks without one (e.g. from `album`).
@@ -362,7 +410,8 @@ impl Store {
     // Decks
     pub fn save_deck(&self, slot: u8, deck: &Deck) -> Result<()> {
         let tape_id = deck.tape().map(|(id, _)| id.0);
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO decks (slot, tape_id, counter_gear, counter_value) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (slot) DO UPDATE SET
                 tape_id = excluded.tape_id,
@@ -373,6 +422,7 @@ impl Store {
         if let Some((id, tape)) = deck.tape() {
             self.save_position(id, tape)?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -388,12 +438,125 @@ impl Store {
         let Some((tape_id, gear, value)) = saved else {
             return Ok(Deck::new(clock));
         };
-        let tape = match tape_id {
-            Some(id) => Some((TapeId(id), self.load_tape(TapeId(id))?)),
+        let tape = match tape_id.map(TapeId) {
+            Some(id) => match self.load_tape(id) {
+                Ok(tape) => Some((id, tape)),
+                // A tape that cannot be read back should not keep the deck from opening.
+                Err(StoreError::Corrupt(_) | StoreError::NotFound(_)) => {
+                    return Ok(Deck::new(clock));
+                }
+                Err(e) => return Err(e),
+            },
             None => None,
         };
         Ok(Deck::restore(clock, tape, gear, value))
     }
+
+    /// Makes saving the deck fail, by moving its table away.
+    #[cfg(test)]
+    pub(crate) fn break_saving(&self) {
+        self.conn
+            .execute_batch("ALTER TABLE decks RENAME TO decks_away;")
+            .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mend_saving(&self) {
+        self.conn
+            .execute_batch("ALTER TABLE decks_away RENAME TO decks;")
+            .unwrap();
+    }
+}
+
+/// A track to add to the library along with an album.
+#[derive(Clone, Copy, Debug)]
+pub struct NewTrack<'a> {
+    pub id: TrackId,
+    pub title: &'a str,
+    pub path: &'a Path,
+}
+
+/// Looks at the file at `path` without changing it.
+fn found_at(path: &Path) -> Result<Found> {
+    if !path.exists() {
+        return Ok(Found::Nothing);
+    }
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let looked = (|| -> rusqlite::Result<Found> {
+        let tables: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+            [],
+            |row| row.get(0),
+        )?;
+        let format: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        Ok(match (tables, format) {
+            (0, 0) => Found::Nothing,
+            (_, FORMAT) => Found::Ours,
+            _ => Found::Foreign,
+        })
+    })();
+    match looked {
+        Ok(found) => Ok(found),
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::NotADatabase =>
+        {
+            Ok(Found::Foreign)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Renames the library at `path` (and its WAL files) to `<path>.old`.
+fn set_aside(path: &Path) -> Result<PathBuf> {
+    let with = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let io = |p: &Path| {
+        let p = p.to_owned();
+        move |e| StoreError::Io(p, e)
+    };
+    for (live, old) in [("-wal", ".old-wal"), ("-shm", ".old-shm")] {
+        let (live, old) = (with(live), with(old));
+        if live.exists() {
+            std::fs::rename(&live, &old).map_err(io(&live))?;
+        } else if old.exists() {
+            // Left over from an earlier set-aside: it does not belong to the new `.old`.
+            std::fs::remove_file(&old).map_err(io(&old))?;
+        }
+    }
+    let old = with(".old");
+    std::fs::rename(path, &old).map_err(io(path))?;
+    Ok(old)
+}
+
+fn insert_tape(conn: &Connection, title: &str, tape: &Tape) -> Result<TapeId> {
+    conn.execute(
+        "INSERT INTO tapes (title, kind, cassette, head_ns, facing) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            title,
+            kind_to_sql(tape.kind()),
+            tape.cassette().total_minutes() as i64,
+            to_ns(tape.head()),
+            side_to_sql(tape.facing())
+        ],
+    )?;
+    let id = TapeId(conn.last_insert_rowid());
+    insert_segments(conn, id, tape)?;
+    Ok(id)
+}
+
+/// Records where the audio for `id` lives.
+fn insert_track(conn: &Connection, id: TrackId, title: &str, path: &Path) -> Result<()> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| corrupt("track path is not valid UTF-8"))?;
+    conn.execute(
+        "INSERT INTO tracks (id, title, path) VALUES (?1, ?2, ?3)",
+        params![track_to_sql(id)?, title, path],
+    )?;
+    Ok(())
 }
 
 fn delete_unused_tracks(conn: &Connection) -> Result<()> {
@@ -675,7 +838,133 @@ mod tests {
         let id = Store::open(&path).unwrap().add_tape("Kept", &tape).unwrap();
         let store = Store::open(&path).unwrap();
         assert_eq!(store.load_tape(id).unwrap(), tape);
+        assert!(store.set_aside().is_none());
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ontape-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_new_library_is_stamped_with_its_format() {
+        let store = Store::open_in_memory().unwrap();
+        let format: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(format, FORMAT);
+    }
+
+    #[test]
+    fn a_library_from_another_version_is_set_aside() {
+        let dir = scratch("foreign");
+        let path = dir.join("ontape.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tapes (id INTEGER PRIMARY KEY); PRAGMA user_version = 7;",
+            )
+            .unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let old = dir.join("ontape.db.old");
+        assert_eq!(store.set_aside(), Some(old.as_path()));
+        assert!(store.set_aside_notice().unwrap().contains("ontape.db.old"));
+        assert!(old.exists());
+        store.add_tape("New", &album()).unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        assert!(store.set_aside().is_none());
+        assert_eq!(store.list_tapes().unwrap().len(), 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tables_without_a_stamp_are_set_aside() {
+        let dir = scratch("unstamped");
+        let path = dir.join("ontape.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE tapes (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        assert!(Store::open(&path).unwrap().set_aside().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_database_is_set_aside() {
+        let dir = scratch("notadb");
+        let path = dir.join("ontape.db");
+        std::fs::write(&path, vec![b'x'; 4096]).unwrap();
+        let store = Store::open(&path).unwrap();
+        assert!(store.set_aside().is_some());
+        assert_eq!(
+            std::fs::read(dir.join("ontape.db.old")).unwrap(),
+            vec![b'x'; 4096]
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_file_becomes_a_library() {
+        let dir = scratch("empty");
+        let path = dir.join("ontape.db");
+        std::fs::write(&path, b"").unwrap();
+        assert!(Store::open(&path).unwrap().set_aside().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_album_is_added_all_or_nothing() {
+        let mut store = Store::open_in_memory().unwrap();
+        let one = NewTrack {
+            id: TrackId(1),
+            title: "One",
+            path: Path::new("/music/1.ogg"),
+        };
+        // The second track reuses an id, so the whole album fails.
+        let twin = NewTrack {
+            title: "Two",
+            ..one
+        };
+        assert!(
+            store
+                .add_album(&[one, twin], &[("Album".to_owned(), album())])
+                .is_err()
+        );
+        assert!(store.list_tapes().unwrap().is_empty());
+        assert_eq!(store.track_path(TrackId(1)).unwrap(), None);
+
+        let ids = store
+            .add_album(&[one], &[("Album".to_owned(), album())])
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(store.tape_title(ids[0]).unwrap(), "Album");
+    }
+
+    #[test]
+    fn a_deck_whose_tape_is_unreadable_opens_empty() {
+        let mut store = Store::open_in_memory().unwrap();
+        let clock = Arc::new(ManualClock::new());
+        let id = store.add_tape("Test", &album()).unwrap();
+        let mut deck = Deck::new(clock.clone());
+        deck.insert(id, store.load_tape(id).unwrap()).unwrap();
+        store.save_deck(0, &deck).unwrap();
+        store
+            .conn
+            .execute(
+                "DELETE FROM segments WHERE tape_id = ?1 AND idx = 0",
+                params![id.0],
+            )
+            .unwrap();
+        assert!(store.load_deck(0, clock).unwrap().is_empty());
     }
 }

@@ -182,8 +182,8 @@ class PlaybackService : Service() {
             }
 
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> if (deck.status.state == DeckState.Playing) {
-                deck.stop()
                 resumeOnFocusGain = true
+                deck.stop()
             }
             AudioManager.AUDIOFOCUS_LOSS -> {
                 hasFocus = false

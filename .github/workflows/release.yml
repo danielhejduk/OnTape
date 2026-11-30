@@ -13,8 +13,25 @@ env:
   CARGO_PROFILE_RELEASE_STRIP: "true"
 
 jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+  version:
+    name: Check version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tag matches the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the version in Cargo.toml ($version). Set the version there to match, or tag v$version."
+            exit 1
+          fi
   build:
     name: Build ${{ matrix.name }}
+    needs: [ci, version]
     strategy:
       fail-fast: false
       matrix:
@@ -60,9 +77,9 @@ jobs:
 
       - name: Package
         run: |
-          dir="${{ matrix.package }}-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          dir="${{ matrix.package }}-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
           mkdir "$dir"
-          cp "target/${{ matrix.target }}/release/${{ matrix.package }}" README.md "$dir/"
+          cp "target/${{ matrix.target }}/release/${{ matrix.package }}" README.md LICENSE "$dir/"
           tar -czf "$dir.tar.gz" "$dir"
           echo "ASSET=$dir.tar.gz" >> "$GITHUB_ENV"
 
@@ -74,6 +91,7 @@ jobs:
   
   android:
     name: Build Android APK
+    needs: [ci, version]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5

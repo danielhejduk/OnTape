@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use ontape_core::deck::{DeckState, DeckStatus};
 use ontape_core::library::{self, RecordedTape, ScannedAlbum};
-use ontape_core::player::Player;
+use ontape_core::player::{self, Player};
 use ontape_core::session::{self, DeckSession};
 use ontape_core::tape::{Cassette, Direction, Recording, Side, Source, Tape, TapeId, TrackId};
 use ontape_core::tape_map::TapeMap;
@@ -63,7 +63,8 @@ pub struct App {
     track_title: Option<(TrackId, Option<String>)>,
     track_line: String,
     cueing: bool,
-    playback_error: Option<String>,
+    /// The last playback error shown, and the track it was about, so it is not repeated.
+    playback_error: Option<(Option<TrackId>, String)>,
     toasts: adw::ToastOverlay,
     cassette: CassetteWidget,
     tape_bar: TapeBar,
@@ -111,7 +112,7 @@ impl Component for App {
         let label = Rc::new(RefCell::new(String::new()));
         let (player, playback_error) = match Player::open(1.0) {
             Ok(player) => (Some(player), None),
-            Err(e) => (None, Some(format!("{e}. Playing silently."))),
+            Err(e) => (None, Some((None, format!("{e}. Playing silently.")))),
         };
 
         // Shelf
@@ -300,8 +301,20 @@ impl Component for App {
         };
         model.refresh();
         model.refresh_shelf();
-        if let Some(error) = &model.playback_error {
-            model.toast(error);
+        if let Some((_, error)) = model.playback_error.clone() {
+            model.toast(&error);
+        }
+        let set_aside = model.session.borrow().store().set_aside_notice();
+        if let Some(notice) = set_aside {
+            let root = root.clone();
+            // Once the window is up, so the dialog has something to sit on.
+            glib::idle_add_local_once(move || {
+                let dialog = adw::AlertDialog::new(Some("Started a New Library"), Some(&notice));
+                dialog.add_response("ok", "_OK");
+                dialog.set_default_response(Some("ok"));
+                dialog.set_close_response("ok");
+                dialog.present(Some(&root));
+            });
         }
 
         let mut widgets = AppWidgets {
@@ -463,37 +476,51 @@ impl App {
     }
 
     fn tick(&mut self) {
-        let ticked = self.session.borrow_mut().tick();
-        match ticked {
-            Ok(events) => {
-                for event in &events {
-                    self.toast(&transport::describe(*event));
+        let (events, unsaved, status) = {
+            let mut session = self.session.borrow_mut();
+            (
+                session.tick(),
+                session.take_save_error(),
+                session.deck().status(),
+            )
+        };
+        for event in &events {
+            self.toast(&transport::describe(*event));
+        }
+        if let Some(e) = unsaved {
+            self.toast(&format!("Saving failed: {e}"));
+        }
+        let Some(player) = &mut self.player else {
+            return;
+        };
+        let playing = player::audible(&status).map(|(track, _)| track);
+        let session = &self.session;
+        match player.sync(&status, |track| session.borrow().store().track_path(track)) {
+            Ok(()) => {
+                // Another song playing fine means the next failure is news again.
+                if playing.is_some()
+                    && self
+                        .playback_error
+                        .as_ref()
+                        .is_some_and(|(track, _)| *track != playing)
+                {
+                    self.playback_error = None;
                 }
             }
-            Err(e) => self.toast(&format!("Saving failed: {e}")),
-        }
-        if let Some(player) = &mut self.player
-            && let Err(e) = player.sync(&self.session.borrow())
-        {
-            let message = format!("Playback: {e}");
-            // The player only reports each track once, but don't repeat ourselves either.
-            if self.playback_error.as_ref() != Some(&message) {
-                self.toast(&message);
-                self.playback_error = Some(message);
+            Err(e) => {
+                let error = (playing, format!("Playback: {e}"));
+                // The player only reports each track once, but don't repeat ourselves either.
+                if self.playback_error.as_ref() != Some(&error) {
+                    self.toast(&error.1);
+                    self.playback_error = Some(error);
+                }
             }
         }
     }
 
     /// Takes a tape off the shelf and puts it in, ejecting whatever was in.
     fn insert(&mut self, id: TapeId) {
-        let inserted = {
-            let mut session = self.session.borrow_mut();
-            match session.deck().tape().map(|(current, _)| current) {
-                Some(current) if current == id => Ok(()),
-                Some(_) => session.eject().and_then(|_| session.insert(id)),
-                None => session.insert(id),
-            }
-        };
+        let inserted = self.session.borrow_mut().change_tape(id);
         match inserted {
             Ok(()) => self.split.set_show_content(true),
             Err(e) => self.toast(&e.to_string()),
@@ -502,19 +529,12 @@ impl App {
     }
 
     fn delete(&mut self, id: TapeId, title: &str) {
-        let in_deck = self
-            .session
-            .borrow()
-            .deck()
-            .tape()
-            .is_some_and(|(current, _)| current == id);
-        if in_deck {
-            self.toast("Eject the tape before throwing it away");
-            return;
-        }
-        let deleted = self.session.borrow().store().delete_tape(id);
+        let deleted = self.session.borrow_mut().delete_tape(id);
         match deleted {
             Ok(()) => self.toast(&format!("Threw away “{title}”")),
+            Err(session::SessionError::TapeInDeck(_)) => {
+                self.toast("Eject the tape before throwing it away");
+            }
             Err(e) => self.toast(&e.to_string()),
         }
         self.refresh_shelf();
@@ -787,7 +807,9 @@ fn add_menu(sender: &ComponentSender<App>) -> gtk::MenuButton {
         .build()
 }
 
-/// Space, ←, →, F, E and R work anywhere in the window (but not in dialogs).
+/// Space, ←, →, F, E and R work anywhere in the window (but not in dialogs or
+/// popovers). Space is left to a focused control while focus is being shown
+/// (the user is moving around with the keyboard), so it can press buttons.
 fn shortcuts(
     root: &adw::ApplicationWindow,
     sender: &ComponentSender<App>,
@@ -802,8 +824,13 @@ fn shortcuts(
                     | gdk::ModifierType::ALT_MASK
                     | gdk::ModifierType::SUPER_MASK,
             );
+        let focus = gtk::prelude::GtkWindowExt::focus(&root);
+        let in_popover = focus
+            .as_ref()
+            .is_some_and(|f| f.ancestor(gtk::Popover::static_type()).is_some());
+        let keyboard_space = key == gdk::Key::space && focus.is_some() && root.gets_focus_visible();
         let msg = match key {
-            _ if busy => return glib::Propagation::Proceed,
+            _ if busy || in_popover || keyboard_space => return glib::Propagation::Proceed,
             gdk::Key::space => AppMsg::PlayPause,
             gdk::Key::Left => AppMsg::Wind(Direction::Backward),
             gdk::Key::Right => AppMsg::Wind(Direction::Forward),
@@ -834,6 +861,10 @@ fn choose_import(root: &adw::ApplicationWindow, sender: &ComponentSender<App>, f
         let audio = gtk::FileFilter::new();
         audio.set_name(Some("Audio"));
         audio.add_mime_type("audio/*");
+        // Not every audio file has a MIME type the system knows (Opus, say).
+        for extension in library::AUDIO_EXTENSIONS {
+            audio.add_suffix(extension);
+        }
         let filters = gio::ListStore::new::<gtk::FileFilter>();
         filters.append(&audio);
         dialog.set_filters(Some(&filters));

@@ -47,8 +47,7 @@ class Deck(private val onTape: OnTape) {
     }
 
     fun load(id: Long) = press {
-        if (status.tape != null) it.eject()
-        it.insert(id)
+        it.changeTape(id)
         it.play()
     }
 
@@ -60,9 +59,8 @@ class Deck(private val onTape: OnTape) {
     fun eject() = press { it.eject() }
 
     fun tick() {
-        runCatching { onTape.tick() }
-            .onSuccess { events -> events.lastOrNull()?.let { message = describe(it) } }
-            .onFailure { message = describe(it) }
+        // A failed save comes back through takeTrouble() in refresh().
+        onTape.tick().lastOrNull()?.let { message = describe(it) }
         refresh()
     }
 
@@ -72,15 +70,17 @@ class Deck(private val onTape: OnTape) {
     }
 
     private fun refresh() {
-        status = onTape.status()
-        val tape = status.tape
-        if (tape?.id != titledTape) {
-            titledTape = tape?.id
-            title = tape?.let { runCatching { onTape.tapeTitle(it.id) }.getOrNull() }
-        }
-        song = onTape.songTitle()
-        if (moving) onTape.setAudioEnabled(true)
-        onTape.takeAudioError()?.let { message = it }
+        runCatching {
+            status = onTape.status()
+            val tape = status.tape
+            if (tape?.id != titledTape) {
+                titledTape = tape?.id
+                title = tape?.let { runCatching { onTape.tapeTitle(it.id) }.getOrNull() }
+            }
+            song = onTape.songTitle()
+            if (moving) onTape.setAudioEnabled(true)
+            onTape.takeTrouble()?.let { message = it }
+        }.onFailure { message = describe(it) }
         listeners.toList().forEach { it() }
     }
 }
@@ -90,7 +90,6 @@ fun describe(event: DeckEvent): String = describeEvent(event)
 fun describe(e: Throwable): String = when (e) {
     is OnTapeException.DeckEmpty -> "No tape in the deck"
     is OnTapeException.TapeInDeck -> "Eject the tape first"
-    is OnTapeException.NoAudioFile -> "This song's file is missing. Was it moved or deleted?"
     is OnTapeException.Storage -> e.reason
     is OnTapeException.Import -> e.reason
     else -> e.message?.takeIf { it.isNotBlank() } ?: e.toString()

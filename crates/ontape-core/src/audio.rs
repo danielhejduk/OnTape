@@ -5,8 +5,9 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::num::NonZero;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use rodio::source::SeekError;
@@ -26,6 +27,7 @@ pub enum AudioError {
     Decode(PathBuf, SymphoniaError),
     NoAudio(PathBuf),
     UnknownLength(PathBuf),
+    Crashed(PathBuf),
 }
 
 impl fmt::Display for AudioError {
@@ -37,11 +39,40 @@ impl fmt::Display for AudioError {
             AudioError::UnknownLength(p) => {
                 write!(f, "{}: cannot tell how long it is", p.display())
             }
+            AudioError::Crashed(p) => {
+                write!(
+                    f,
+                    "{}: the file is damaged and cannot be played",
+                    p.display()
+                )
+            }
         }
     }
 }
 
-impl std::error::Error for AudioError {}
+impl std::error::Error for AudioError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            AudioError::Open(_, e) => Some(e),
+            AudioError::Decode(_, e) => Some(e),
+            AudioError::NoAudio(_) | AudioError::UnknownLength(_) | AudioError::Crashed(_) => None,
+        }
+    }
+}
+
+/// A failure met while a source plays on the audio thread, kept for the player to report.
+#[derive(Clone, Debug, Default)]
+pub struct ReadFailure(Arc<Mutex<Option<AudioError>>>);
+
+impl ReadFailure {
+    pub fn take(&self) -> Option<AudioError> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn set(&self, error: AudioError) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+    }
+}
 
 /// Where a track's path is a `content://` URI rather than a file (Android's
 /// storage picker hands those out), this opens it.
@@ -98,6 +129,7 @@ pub struct FileSource {
     pos: usize,
     /// Interleaved samples still to drop after an accurate seek landed early.
     skip: usize,
+    failure: ReadFailure,
 }
 
 impl FileSource {
@@ -135,7 +167,7 @@ impl FileSource {
         }
         .or_else(|| {
             let frames = track.num_frames?;
-            let rate = params.sample_rate?;
+            let rate = params.sample_rate.filter(|&rate| rate > 0)?;
             Some(Duration::from_secs_f64(frames as f64 / rate as f64))
         });
 
@@ -151,12 +183,31 @@ impl FileSource {
             buf: Vec::new(),
             pos: 0,
             skip: 0,
+            failure: ReadFailure::default(),
         };
         // Decode the first packet up front: it tells the real output rate and channel count.
         if !source.refill() {
-            return Err(AudioError::NoAudio(path.to_owned()));
+            return Err(source
+                .failure
+                .take()
+                .unwrap_or_else(|| AudioError::NoAudio(path.to_owned())));
         }
         Ok(source)
+    }
+
+    /// A handle on the error that ends playback early, if one does.
+    pub fn failure(&self) -> ReadFailure {
+        self.failure.clone()
+    }
+
+    /// Ends the stream. A file that just stops short ends quietly; anything else is recorded.
+    fn fail(&mut self, error: SymphoniaError) -> bool {
+        let cut_short = matches!(&error, SymphoniaError::IoError(e) if e.kind() == io::ErrorKind::UnexpectedEof);
+        if !cut_short {
+            self.failure
+                .set(AudioError::Decode(self.path.clone(), error));
+        }
+        false
     }
 
     pub fn len(&self) -> Result<Duration, AudioError> {
@@ -164,8 +215,22 @@ impl FileSource {
             .ok_or_else(|| AudioError::UnknownLength(self.path.clone()))
     }
 
-    /// Decodes the next packet into `buf`. Returns `false` at the end of the stream.
+    /// Decodes the next packet into `buf`. Returns `false` at the end of the
+    /// stream. A decoder that panics on a damaged file ends the stream too.
     fn refill(&mut self) -> bool {
+        match catch_unwind(AssertUnwindSafe(|| self.decode_next())) {
+            Ok(more) => more,
+            Err(_) => {
+                self.buf.clear();
+                self.pos = 0;
+
+                self.failure.set(AudioError::Crashed(self.path.clone()));
+                false
+            }
+        }
+    }
+
+    fn decode_next(&mut self) -> bool {
         self.buf.clear();
         self.pos = 0;
         while self.buf.is_empty() {
@@ -176,7 +241,7 @@ impl FileSource {
                     self.decoder.reset();
                     continue;
                 }
-                Err(_) => return false,
+                Err(e) => return self.fail(e),
             };
             if packet.track_id != self.track_id {
                 continue;
@@ -184,7 +249,7 @@ impl FileSource {
             let decoded = match self.decoder.decode(&packet) {
                 Ok(decoded) => decoded,
                 Err(SymphoniaError::DecodeError(_)) => continue, // a damaged packet: skip it
-                Err(_) => return false,
+                Err(e) => return self.fail(e),
             };
             let spec = decoded.spec();
             if let (Some(rate), Some(channels)) = (
@@ -300,6 +365,48 @@ mod tests {
         wav.extend_from_slice(&data_len.to_le_bytes());
         wav.resize(wav.len() + data_len as usize, 0);
         File::create(path).unwrap().write_all(&wav).unwrap();
+    }
+
+    #[test]
+    fn a_song_that_plays_to_its_end_reports_no_failure() {
+        let dir = std::env::temp_dir().join(format!("ontape-audio-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("song.wav");
+        write_wav(&file);
+
+        let source = FileSource::open(&file).unwrap();
+        let failure = source.failure();
+        assert_eq!(source.count(), 8_000);
+        assert!(failure.take().is_none());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_cut_short_ends_quietly() {
+        let dir = std::env::temp_dir().join(format!("ontape-audio-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("song.wav");
+        write_wav(&file);
+        let whole = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &whole[..whole.len() - 8_000]).unwrap();
+
+        let source = FileSource::open(&file).unwrap();
+        let failure = source.failure();
+        let played = source.count();
+        assert!(played > 0 && played <= 4_000);
+        assert!(failure.take().is_none());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_failure_is_handed_over_once() {
+        let failure = ReadFailure::default();
+        assert!(failure.take().is_none());
+        failure.set(AudioError::Crashed("song.ogg".into()));
+        assert!(matches!(failure.take(), Some(AudioError::Crashed(_))));
+        assert!(failure.take().is_none());
     }
 
     #[test]

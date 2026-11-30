@@ -2,14 +2,13 @@
 //! the deck plays comes out of the speakers, at the same offset.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rodio::{DeviceSinkBuilder, MixerDeviceSink};
 
-use crate::audio::{AudioError, FileSource};
+use crate::audio::{AudioError, FileSource, ReadFailure};
 use crate::deck::{DeckState, DeckStatus};
-use crate::session::DeckSession;
 use crate::store::StoreError;
 use crate::tape::{Source, TrackId};
 
@@ -74,13 +73,53 @@ pub fn audible(status: &DeckStatus) -> Option<(TrackId, Duration)> {
     }
 }
 
+/// What `sync` does to bring the audio in line with the tape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Keep,
+    Seek,
+    Load,
+}
+
+/// Decides what to do about `track` playing at `offset`, given what is loaded
+/// (and whether it can seek), whether it has run out, and where it is.
+fn next_step(
+    loaded: Option<(TrackId, bool)>,
+    finished: bool,
+    pos: Duration,
+    track: TrackId,
+    offset: Duration,
+    rate: f64,
+) -> Step {
+    match loaded {
+        Some((current, seekable)) if current == track => {
+            // Finished early (file shorter than its slot on tape): stay quiet.
+            // A song that cannot seek plays on from wherever it is.
+            let in_step = pos.abs_diff(offset) <= MAX_DRIFT.mul_f64(rate.max(1.0));
+            if finished || in_step || !seekable {
+                Step::Keep
+            } else {
+                Step::Seek
+            }
+        }
+        _ => Step::Load,
+    }
+}
+
+/// The song in the player. Also set after a failed load, so it is not retried every tick.
+struct Loaded {
+    track: TrackId,
+    /// Cleared once a seek fails, so the song is never re-seeked (or reloaded) again.
+    seekable: bool,
+    failure: ReadFailure,
+}
+
 pub struct Player {
     // Dropping the sink closes the audio device, so it lives as long as the player.
     _sink: MixerDeviceSink,
     player: rodio::Player,
     rate: f64,
-    /// The track loaded into `player` (also set after a failed load, so it is not retried every tick).
-    current: Option<TrackId>,
+    loaded: Option<Loaded>,
 }
 
 impl Player {
@@ -95,46 +134,69 @@ impl Player {
             _sink: sink,
             player,
             rate,
-            current: None,
+            loaded: None,
         })
     }
 
     /// Brings the audio in line with the deck. Call it often (every ~100 ms).
-    pub fn sync(&mut self, session: &DeckSession) -> Result<(), PlaybackError> {
-        let Some((track, offset)) = audible(&session.deck().status()) else {
-            if self.current.take().is_some() {
+    /// `path_of` looks up a track's audio file; it is only called to load a new song.
+    pub fn sync(
+        &mut self,
+        status: &DeckStatus,
+        path_of: impl FnOnce(TrackId) -> Result<Option<PathBuf>, StoreError>,
+    ) -> Result<(), PlaybackError> {
+        let Some((track, offset)) = audible(status) else {
+            if self.loaded.take().is_some() {
                 self.player.clear();
             }
             return Ok(());
         };
 
-        if self.current == Some(track) {
-            // Finished early (file shorter than its slot on tape) or failed to load: stay quiet.
-            if self.player.empty() {
-                return Ok(());
+        if let Some(loaded) = &self.loaded
+            && loaded.track == track
+            && let Some(error) = loaded.failure.take()
+        {
+            return Err(error.into());
+        }
+        let step = next_step(
+            self.loaded.as_ref().map(|l| (l.track, l.seekable)),
+            self.player.empty(),
+            self.player.get_pos(),
+            track,
+            offset,
+            self.rate,
+        );
+        match step {
+            Step::Keep => Ok(()),
+            Step::Seek => {
+                if self.player.try_seek(offset).is_err()
+                    && let Some(loaded) = &mut self.loaded
+                {
+                    loaded.seekable = false;
+                }
+                Ok(())
             }
-            let pos = self.player.get_pos();
-            let drift = pos.abs_diff(offset);
-            if drift <= MAX_DRIFT.mul_f64(self.rate.max(1.0))
-                || self.player.try_seek(offset).is_ok()
-            {
-                return Ok(());
+            Step::Load => {
+                self.player.clear();
+                self.loaded = Some(Loaded {
+                    track,
+                    seekable: true,
+                    failure: ReadFailure::default(),
+                });
+                let path = path_of(track)?.ok_or(PlaybackError::NoFile(track))?;
+                let source = FileSource::open(&path)?;
+                let failure = source.failure();
+                self.player.append(source);
+                let seekable = offset.is_zero() || self.player.try_seek(offset).is_ok();
+                self.loaded = Some(Loaded {
+                    track,
+                    seekable,
+                    failure,
+                });
+                self.player.play();
+                Ok(())
             }
         }
-
-        self.player.clear();
-        self.current = Some(track);
-        let path = session
-            .store()
-            .track_path(track)?
-            .ok_or(PlaybackError::NoFile(track))?;
-        self.player.append(FileSource::open(&path)?);
-        if !offset.is_zero() {
-            // Not every format can seek; then the song just plays from the top.
-            let _ = self.player.try_seek(offset);
-        }
-        self.player.play();
-        Ok(())
     }
 }
 
@@ -175,5 +237,66 @@ mod tests {
 
         deck.stop().unwrap();
         assert_eq!(audible(&deck.status()), None);
+    }
+
+    const SONG: TrackId = TrackId(1);
+
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    #[test]
+    fn loads_when_nothing_or_another_song_is_loaded() {
+        assert_eq!(
+            next_step(None, true, secs(0), SONG, secs(5), 1.0),
+            Step::Load
+        );
+        let other = Some((TrackId(2), true));
+        assert_eq!(
+            next_step(other, false, secs(5), SONG, secs(5), 1.0),
+            Step::Load
+        );
+    }
+
+    #[test]
+    fn keep_a_song_that_is_in_step_and_seeks_one_that_drifted() {
+        let loaded = Some((SONG, true));
+        let near = secs(5) + MAX_DRIFT;
+        assert_eq!(
+            next_step(loaded, false, near, SONG, secs(5), 1.0),
+            Step::Keep
+        );
+        assert_eq!(
+            next_step(loaded, false, secs(9), SONG, secs(5), 1.0),
+            Step::Seek
+        );
+        assert_eq!(
+            next_step(loaded, false, secs(1), SONG, secs(5), 1.0),
+            Step::Seek
+        );
+        // A deck running fast is allowed proportionally more drift.
+        assert_eq!(
+            next_step(loaded, false, secs(6), SONG, secs(5), 4.0),
+            Step::Keep
+        );
+    }
+
+    #[test]
+    fn a_song_that_cannot_seek_is_never_reloaded() {
+        let stuck = Some((SONG, false));
+        for tick in 0..50 {
+            let pos = Duration::from_millis(100 * tick);
+            let offset = secs(30) + pos;
+            assert_eq!(next_step(stuck, false, pos, SONG, offset, 1.0), Step::Keep);
+        }
+    }
+
+    #[test]
+    fn a_finished_song_stays_quiet() {
+        let loaded = Some((SONG, true));
+        assert_eq!(
+            next_step(loaded, true, secs(0), SONG, secs(50), 1.0),
+            Step::Keep
+        );
     }
 }

@@ -12,7 +12,6 @@ pub enum OnTapeError {
     NotPlaying,
     TapeNotFound { id: i64 },
     TapeInDeck { id: i64 },
-    NoAudioFile { track_id: u64 },
     Storage { reason: String },
     Import { reason: String },
 }
@@ -25,9 +24,6 @@ impl fmt::Display for OnTapeError {
             OnTapeError::NotPlaying => DeckError::NotPlaying.fmt(f),
             OnTapeError::TapeNotFound { id } => write!(f, "no tape #{id}"),
             OnTapeError::TapeInDeck { id } => write!(f, "tape #{id} is in the deck"),
-            OnTapeError::NoAudioFile { track_id } => {
-                write!(f, "track {track_id} has no audio file")
-            }
             OnTapeError::Storage { reason } | OnTapeError::Import { reason } => f.write_str(reason),
         }
     }
@@ -61,6 +57,7 @@ impl From<SessionError> for OnTapeError {
         match e {
             SessionError::Deck(e) => e.into(),
             SessionError::Store(e) => e.into(),
+            SessionError::TapeInDeck(id) => OnTapeError::TapeInDeck { id: id.0 },
         }
     }
 }

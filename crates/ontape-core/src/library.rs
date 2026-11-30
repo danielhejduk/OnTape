@@ -5,15 +5,16 @@
 //! [`record`] writes the tracks and tapes to the store (fast, on the thread
 //! that owns the store).
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::audio::AudioError;
 use crate::player;
-use crate::store::{Store, StoreError};
+use crate::store::{NewTrack, Store, StoreError};
 use crate::tape::{
-    Cassette, LayoutError, LayoutOptions, Side, Source, TapeId, TrackInfo, layout_album,
+    Cassette, LayoutError, LayoutOptions, Side, Source, Tape, TapeId, TrackInfo, layout_album,
 };
 
 /// File extensions treated as audio when importing a folder.
@@ -118,7 +119,7 @@ pub fn scan(path: &Path, title: Option<String>) -> Result<ScannedAlbum> {
         .map_err(|e| LibraryError::Io(path.to_owned(), e))?;
     let files = if path.is_dir() {
         let mut files = Vec::new();
-        collect_audio(&path, &mut files)?;
+        collect_audio(&path, &mut files, &mut HashSet::new())?;
         files
     } else {
         vec![path.clone()]
@@ -151,13 +152,17 @@ pub fn scan(path: &Path, title: Option<String>) -> Result<ScannedAlbum> {
 
 /// Adds a scanned album's tracks to the library and records it onto tapes.
 pub fn record(store: &mut Store, album: &ScannedAlbum) -> Result<Vec<RecordedTape>> {
-    let mut tracks = Vec::with_capacity(album.files.len());
     let ids = store.new_track_ids(album.files.len())?;
+    let (mut tracks, mut files) = (Vec::new(), Vec::new());
     for (id, file) in ids.into_iter().zip(&album.files) {
-        store.add_track(id, &file.title, &file.path)?;
         tracks.push(TrackInfo { id, len: file.len });
+        files.push(NewTrack {
+            id,
+            title: &file.title,
+            path: &file.path,
+        });
     }
-    record_tracks(store, &album.title, &tracks)
+    put_on_shelf(store, &album.title, &tracks, &files)
 }
 
 /// Records an album of made-up tracks with these lengths (no audio files).
@@ -182,16 +187,35 @@ pub fn record_tracks(
     title: &str,
     tracks: &[TrackInfo],
 ) -> Result<Vec<RecordedTape>> {
+    put_on_shelf(store, title, tracks, &[])
+}
+
+/// Lays `tracks` out and stores them along with `files` (the tracks' audio,
+/// if any) in one go, so a failure leaves nothing half-added.
+fn put_on_shelf(
+    store: &mut Store,
+    title: &str,
+    tracks: &[TrackInfo],
+    files: &[NewTrack<'_>],
+) -> Result<Vec<RecordedTape>> {
     let tapes = layout_album(tracks, &LayoutOptions::default())?;
     let count = tapes.len();
+    let tapes: Vec<(String, Tape)> = tapes
+        .into_iter()
+        .enumerate()
+        .map(|(i, tape)| {
+            let name = if count == 1 {
+                title.to_owned()
+            } else {
+                format!("{title} ({}/{count})", i + 1)
+            };
+            (name, tape)
+        })
+        .collect();
+    let ids = store.add_album(files, &tapes)?;
+
     let mut recorded = Vec::with_capacity(count);
-    for (i, tape) in tapes.iter().enumerate() {
-        let name = if count == 1 {
-            title.to_owned()
-        } else {
-            format!("{title} ({}/{count})", i + 1)
-        };
-        let id = store.add_tape(&name, tape)?;
+    for (id, (name, tape)) in ids.into_iter().zip(tapes) {
         let songs = |side| {
             tape.recording(side)
                 .segments()
@@ -201,9 +225,9 @@ pub fn record_tracks(
         };
         recorded.push(RecordedTape {
             id,
-            title: name,
             cassette: tape.cassette(),
             songs: [songs(Side::A), songs(Side::B)],
+            title: name,
         });
     }
     Ok(recorded)
@@ -217,8 +241,15 @@ pub fn is_audio(path: &Path) -> bool {
 
 /// Appends the audio files in `dir` and, after them, those in its subfolders
 /// (e.g. "CD1", "CD2", or an artist's albums), each folder in track order.
-/// Hidden files and folders are skipped.
-fn collect_audio(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+/// Hidden files and folders are skipped, and so is a folder already visited
+/// (a symlink back up the tree would otherwise loop forever).
+fn collect_audio(dir: &Path, files: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) -> Result<()> {
+    let real = dir
+        .canonicalize()
+        .map_err(|e| LibraryError::Io(dir.to_owned(), e))?;
+    if !seen.insert(real) {
+        return Ok(());
+    }
     let entries = std::fs::read_dir(dir).map_err(|e| LibraryError::Io(dir.to_owned(), e))?;
     let (mut here, mut subdirs) = (Vec::new(), Vec::new());
     for path in entries.filter_map(|entry| entry.ok().map(|e| e.path())) {
@@ -238,7 +269,7 @@ fn collect_audio(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     subdirs.sort_by_cached_key(|p| track_order(p));
     files.append(&mut here);
     for sub in subdirs {
-        collect_audio(&sub, files)?;
+        collect_audio(&sub, files, seen)?;
     }
     Ok(())
 }
@@ -401,7 +432,7 @@ mod tests {
             std::fs::write(dir.join(file), "").unwrap();
         }
         let mut files = Vec::new();
-        collect_audio(&dir, &mut files).unwrap();
+        collect_audio(&dir, &mut files, &mut HashSet::new()).unwrap();
         let names: Vec<String> = files
             .iter()
             .map(|p| p.strip_prefix(&dir).unwrap().display().to_string())
@@ -423,6 +454,21 @@ mod tests {
             scan(&dir.join("missing"), None),
             Err(LibraryError::Io(..))
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_back_up_the_tree_is_followed_once() {
+        let dir = std::env::temp_dir().join(format!("ontape-library-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("CD1")).unwrap();
+        std::fs::write(dir.join("CD1/1. a.ogg"), b"").unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("CD1/loop")).unwrap();
+
+        let mut files = Vec::new();
+        collect_audio(&dir, &mut files, &mut HashSet::new()).unwrap();
+        assert_eq!(files, [dir.join("CD1/1. a.ogg")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

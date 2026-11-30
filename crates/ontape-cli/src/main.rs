@@ -149,6 +149,7 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         None => store::default_db_path().map_err(|e| format!("{e}, or pass --db"))?,
     };
     let store = Store::open_creating_dir(&db)?;
+    let set_aside = store.set_aside_notice();
     let session = Arc::new(Mutex::new(DeckSession::open(store, 0, clock)?));
 
     let speed_note = if opts.speed == 1.0 {
@@ -161,6 +162,9 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         db.display()
     );
     println!("{}", status_line(&lock(&session)));
+    if let Some(notice) = set_aside {
+        println!("* {notice}");
+    }
 
     let running = Arc::new(AtomicBool::new(true));
     let ticker = {
@@ -178,17 +182,23 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
             };
             while running.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(100));
-                let mut session = lock(&session);
-                match session.tick() {
-                    Ok(events) => {
-                        for event in events {
-                            println!("\n* {}", describe(event));
-                        }
-                    }
-                    Err(e) => eprintln!("\n* saving failed: {e}"),
+                let (events, unsaved, status) = {
+                    let mut session = lock(&session);
+                    (
+                        session.tick(),
+                        session.take_save_error(),
+                        session.deck().status(),
+                    )
+                };
+                for event in events {
+                    println!("\n* {}", describe(event));
+                }
+                if let Some(e) = unsaved {
+                    eprintln!("\n* saving failed: {e}");
                 }
                 if let Some(player) = &mut player
-                    && let Err(e) = player.sync(&session)
+                    && let Err(e) =
+                        player.sync(&status, |track| lock(&session).store().track_path(track))
                 {
                     eprintln!("\n* playback: {e}");
                 }
@@ -263,10 +273,7 @@ fn command(s: &mut DeckSession, command: Command) -> Result<Flow, Box<dyn Error>
             println!("added #{} \"{title}\"", id.0);
         }
         Command::Delete { id } => {
-            if s.deck().tape().is_some_and(|(inserted, _)| inserted == id) {
-                return Err("eject the tape first".into());
-            }
-            s.store().delete_tape(id)?;
+            s.delete_tape(id)?;
             println!("deleted #{}", id.0);
         }
 
@@ -331,9 +338,22 @@ fn import(
     path: &Path,
     title: Option<String>,
 ) -> Result<(), Box<dyn Error>> {
-    let album = library::scan(path, title)?;
+    let album = library::scan(&expand_home(path), title)?;
     print_recorded(&library::record(lock(session).store_mut(), &album)?);
     Ok(())
+}
+
+/// Expands a leading `~` to the home folder, as a shell would (the REPL has no shell).
+fn expand_home(path: &Path) -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    expand_home_in(path, home.as_deref())
+}
+
+fn expand_home_in(path: &Path, home: Option<&Path>) -> PathBuf {
+    match (path.strip_prefix("~"), home) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => path.to_owned(),
+    }
 }
 
 fn print_recorded(tapes: &[RecordedTape]) {
@@ -502,4 +522,39 @@ fn split_args(line: &str) -> Result<Vec<String>, String> {
         args.push(current);
     }
     Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_leading_tilde_is_the_home_folder() {
+        let home = Some(Path::new("/home/me"));
+        let expand = |path: &str| expand_home_in(Path::new(path), home);
+        assert_eq!(expand("~/Music/Album"), Path::new("/home/me/Music/Album"));
+        assert_eq!(expand("~"), Path::new("/home/me"));
+        assert_eq!(expand("/music/~/Album"), Path::new("/music/~/Album"));
+        assert_eq!(expand("~other/Music"), Path::new("~other/Music"));
+        assert_eq!(expand("Music/Album"), Path::new("Music/Album"));
+    }
+
+    #[test]
+    fn without_a_home_folder_the_tilde_stays() {
+        assert_eq!(
+            expand_home_in(Path::new("~/Music"), None),
+            Path::new("~/Music")
+        );
+    }
+
+    #[test]
+    fn splits_a_line_into_words_and_quoted_phrases() {
+        assert_eq!(
+            split_args(r#"import "~/My Music/Album"  --title "Side ""#).unwrap(),
+            ["import", "~/My Music/Album", "--title", "Side "]
+        );
+        assert_eq!(split_args(r#"blank c60 """#).unwrap(), ["blank", "c60", ""]);
+        assert!(split_args("   ").unwrap().is_empty());
+        assert!(split_args(r#"import "unfinished"#).is_err());
+    }
 }

@@ -1,6 +1,7 @@
 //! The speaker: a thread that plays whatever song the deck has under the
 //! head, through the core's player, so the app only has to press buttons.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -18,7 +19,7 @@ const IDLE_CLOSE: Duration = Duration::from_secs(10);
 const RETRY_OPEN: Duration = Duration::from_secs(5);
 
 /// The last thing that went wrong with playback, until the app takes it.
-pub(crate) type AudioError = Arc<Mutex<Option<String>>>;
+pub(crate) type Trouble = Arc<Mutex<Option<String>>>;
 
 pub(crate) struct Speaker {
     stop: Arc<AtomicBool>,
@@ -28,7 +29,7 @@ pub(crate) struct Speaker {
 impl Speaker {
     pub(crate) fn start(
         session: Arc<Mutex<DeckSession>>,
-        error: AudioError,
+        error: Trouble,
     ) -> std::io::Result<Speaker> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread = thread::Builder::new()
@@ -41,6 +42,11 @@ impl Speaker {
             stop,
             thread: Some(thread),
         })
+    }
+
+    /// False once the thread has ended (it only ends early if it could not recover).
+    pub(crate) fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 }
 
@@ -72,29 +78,38 @@ fn run(session: &Mutex<DeckSession>, error: &Mutex<Option<String>>, stop: &Atomi
     };
 
     while !stop.load(Ordering::Relaxed) {
-        let audible = player::audible(&lock(session).deck().status()).is_some();
-        if audible {
-            last_heard = Instant::now();
-            if player.is_none() && Instant::now() >= next_open {
-                // Opened without the session locked: it can take a while.
-                match Player::open(1.0) {
-                    Ok(opened) => player = Some(opened),
-                    Err(e) => {
-                        next_open = Instant::now() + RETRY_OPEN;
-                        report(Some(format!("{e}. Playing silently.")));
+        let step = catch_unwind(AssertUnwindSafe(|| {
+            let status = lock(session).deck().status();
+            if player::audible(&status).is_some() {
+                last_heard = Instant::now();
+                if player.is_none() && Instant::now() >= next_open {
+                    // Opened without the session locked: it can take a while.
+                    match Player::open(1.0) {
+                        Ok(opened) => player = Some(opened),
+                        Err(e) => {
+                            next_open = Instant::now() + RETRY_OPEN;
+                            report(Some(format!("{e}. Playing silently.")));
+                        }
                     }
                 }
+            } else if player.is_some() && last_heard.elapsed() >= IDLE_CLOSE {
+                player = None;
             }
-        } else if player.is_some() && last_heard.elapsed() >= IDLE_CLOSE {
-            player = None;
-        }
 
-        if let Some(player) = &mut player {
-            // The player reports a bad track once; it's not retried.
-            match player.sync(&lock(session)) {
-                Ok(()) => report(None),
-                Err(e) => report(Some(format!("Playback: {e}"))),
+            if let Some(player) = &mut player {
+                // The session is locked only to look up a new song's file, not
+                // while the audio is (re)loaded. The player reports a bad track once.
+                match player.sync(&status, |track| lock(session).store().track_path(track)) {
+                    Ok(()) => report(None),
+                    Err(e) => report(Some(format!("Playback: {e}"))),
+                }
             }
+        }));
+        if step.is_err() {
+            // Start over with a fresh player rather than lose sound for good.
+            player = None;
+            next_open = Instant::now() + RETRY_OPEN;
+            report(Some("Playback stopped unexpectedly. Trying again.".into()));
         }
         thread::sleep(SYNC_EVERY);
     }

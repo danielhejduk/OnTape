@@ -46,7 +46,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -81,6 +80,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        app.startupFailure?.let { failure ->
+            setContent { OnTapeTheme { LibraryProblem(describe(failure)) } }
+            return
+        }
         setContent {
             OnTapeTheme {
                 val snackbar = remember { SnackbarHostState() }
@@ -186,32 +189,26 @@ fun time(ms: ULong): String {
 @Composable
 fun ShelfScreen(onTape: OnTape, deck: Deck, snackbar: SnackbarHostState, scope: CoroutineScope) {
     val inDeck = deck.status.tape
-    var reloads by remember { mutableIntStateOf(0) }
-    // Thrown away but still undoable: hidden now, deleted once the snackbar goes.
-    var binned by remember { mutableStateOf(emptySet<Long>()) }
+    val app = LocalContext.current.app
     var tapes by remember { mutableStateOf<List<TapeSummary>?>(null) }
-    LaunchedEffect(inDeck?.id, deck.status.state, reloads) {
+    LaunchedEffect(inDeck?.id, deck.status.state, app.deletions) {
         tapes = withContext(Dispatchers.IO) { runCatching { onTape.listTapes() }.getOrDefault(emptyList()) }
     }
-    val shelf = tapes?.filter { it.id !in binned } ?: return
+    val shelf = tapes?.filter { it.id !in app.binned } ?: return
     if (shelf.isEmpty()) {
         Hint("No tapes yet.\nTap + to record an album onto tape.")
         return
     }
 
     fun throwAway(tape: TapeSummary) {
-        binned = binned + tape.id
+        app.throwAway(tape.id)
         scope.launch {
             val result = snackbar.showSnackbar(
                 "Threw away “${tape.title}”",
                 actionLabel = "Undo",
                 duration = SnackbarDuration.Short,
             )
-            if (result != SnackbarResult.ActionPerformed) {
-                withContext(Dispatchers.IO) { runCatching { onTape.deleteTape(tape.id) } }
-                reloads++
-            }
-            binned = binned - tape.id
+            if (result == SnackbarResult.ActionPerformed) app.undoThrowAway(tape.id) else app.deleteNow(tape.id)
         }
     }
 
@@ -239,6 +236,19 @@ fun ShelfScreen(onTape: OnTape, deck: Deck, snackbar: SnackbarHostState, scope: 
             ) {
                 Text(tape.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
+        }
+    }
+}
+
+@Composable
+fun LibraryProblem(reason: String) {
+    Scaffold { padding ->
+        Column(
+            Modifier.padding(padding).padding(32.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Text("OnTape can't open its library", style = MaterialTheme.typography.headlineSmall)
+            Text(reason, color = MaterialTheme.colorScheme.error)
         }
     }
 }
@@ -344,8 +354,9 @@ fun queryAlbums(resolver: ContentResolver): List<Album> {
     val columns = arrayOf(Media.ALBUM_ID, Media.ALBUM, Media.ARTIST, Media.TITLE, Media.DATA)
     resolver.query(Media.EXTERNAL_CONTENT_URI, columns, "${Media.IS_MUSIC} != 0", null, Media.TRACK)?.use { c ->
         while (c.moveToNext()) {
+            val path: String = c.getString(4) ?: continue
             val album = albums.getOrPut(c.getLong(0)) { Album(c.getString(1).orEmpty(), c.getString(2).orEmpty()) }
-            album.songs += ImportTrack(path = c.getString(4), title = c.getString(3))
+            album.songs += ImportTrack(path = path, title = c.getString(3))
         }
     }
     return albums.values.sortedBy { it.title.lowercase() }
