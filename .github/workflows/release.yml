@@ -100,7 +100,7 @@ jobs:
       # Signing needs these repository secrets:
       #   ANDROID_KEYSTORE_BASE64   base64 of the keystore file
       #   ANDROID_KEYSTORE_PASSWORD
-      #   ANDROID_KEY_ALIAS
+      #   ANDROID_KEYSTORE_ALIAS
       #   ANDROID_KEY_PASSWORD      optional, defaults to the keystore password
       # A tag build fails without them, since an unsigned APK can't be
       # installed; a manual run builds an unsigned one instead.
@@ -121,7 +121,7 @@ jobs:
         working-directory: android
         env:
           ONTAPE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ONTAPE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ONTAPE_KEY_ALIAS: ${{ secrets.ANDROID_KEYSTORE_ALIAS }}
           ONTAPE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
