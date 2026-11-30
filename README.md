@@ -1,5 +1,5 @@
 # OnTape
-A music player that simulates a real cassette player. Works in CLI and GUI. Supports mp3, ogg/opus, flac, wav, m4a/aac, aiff.
+A music player that simulates a real cassette player. Works on Linux & Android with other platforms coming soon. Supports mp3, ogg/opus, flac, wav, m4a/aac, aiff.
 ## Usage
 ### GUI
 ![OnTape running on Linux](images/linux.png)  
